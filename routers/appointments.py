@@ -25,6 +25,12 @@ async def create_appointment(
             detail="Service not found"
         )
 
+    if not crud.is_appointment_start_time_allowed(appointment.start_time):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Appointment start time must be between 09:00 and 19:00 Europe/Rome.",
+        )
+
     # Calculate end time based on service duration (in minutes)
     end_time = appointment.start_time + timedelta(minutes=service.duration)
 

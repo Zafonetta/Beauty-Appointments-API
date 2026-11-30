@@ -1,5 +1,5 @@
 # 🚀 Beauty Appointments REST API
-A high-performance, asynchronous REST API for a beauty salon platform built with FastAPI, PostgreSQL, and SQLAlchemy 2.0.
+A high-performance, asynchronous REST API for a private home studio appointment platform built with FastAPI, PostgreSQL, and SQLAlchemy 2.0.
 
 ## ✨ Key Features
 * **JWT Authentication:** Secure login, registration, role-based access (User/Admin), and session management.
@@ -21,4 +21,4 @@ The application is fully containerized and deployed on **Google Cloud Run** conn
 * **Package Manager:** uv / pip
 
 ## Telegram & Admin Bridge
-Configure `TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`, salon location vars (`SALON_NAME`, `SALON_ADDRESS`, `SALON_LATITUDE`, `SALON_LONGITUDE`, `GOOGLE_MAPS_URL`), and `ADMIN_TELEGRAM_CHAT_ID` in `.env` (locally) or Cloud Run. Uses `Europe/Rome` time, retries transient Gemini `503` errors, deduplicates `update_id` per instance, and routes admin replies to forwarded client messages via an in-memory map (reset on redeploy/restart or across instances).
+Configure `TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`, private studio location vars (`SALON_NAME`, `SALON_ADDRESS`, `SALON_LATITUDE`, `SALON_LONGITUDE`, `GOOGLE_MAPS_URL`), and `ADMIN_TELEGRAM_CHAT_ID` in `.env` (locally) or Cloud Run. Appointment starts are allowed Monday through Sunday from 09:00 to 19:00 Europe/Rome. Uses `Europe/Rome` time, retries transient Gemini `503` errors, deduplicates `update_id` per instance, and routes admin replies to forwarded client messages via an in-memory map (reset on redeploy/restart or across instances).

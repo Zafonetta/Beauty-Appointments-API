@@ -56,6 +56,7 @@ CHECK_AVAILABILITY_TOOL = "check_nail_appointment_availability"
 BOOK_APPOINTMENT_TOOL = "book_nail_appointment"
 FIND_UPCOMING_APPOINTMENTS_TOOL = "find_upcoming_appointments"
 RESCHEDULE_BOOKING_TOOL = "reschedule_booking"
+CANCEL_BOOKING_TOOL = "cancel_booking"
 MAX_FUNCTION_CALL_ROUNDS = 5
 
 
@@ -154,7 +155,7 @@ def _is_location_request(text: str) -> bool:
         "directions",
         "where are you",
         "where are you located",
-        "where is the salon",
+        "where is the studio",
         "how do i get",
         "how to get there",
         "how can i get there",
@@ -180,19 +181,37 @@ def _is_location_request(text: str) -> bool:
 def _localized_location_message(language: str) -> str:
     maps_url = _google_maps_url()
     if language == "it":
-        return f"{settings.salon_name} si trova in {settings.salon_address}.\nMappa: {maps_url}"
+        return f"Studio privato {settings.salon_name}: {settings.salon_address}.\nMappa: {maps_url}"
     if language == "ru":
-        return f"{settings.salon_name} находится по адресу: {settings.salon_address}.\nКарта: {maps_url}"
-    return f"{settings.salon_name} is located at {settings.salon_address}.\nMap: {maps_url}"
+        return f"Частная домашняя студия {settings.salon_name}, адрес: {settings.salon_address}.\nКарта: {maps_url}"
+    return f"{settings.salon_name} private home studio is at {settings.salon_address}.\nMap: {maps_url}"
+
+
+def _first_name(value: str | None) -> str:
+    """Keep only the first whitespace-separated name component."""
+    return value.strip().split(maxsplit=1)[0] if value and value.strip() else ""
 
 
 # Returns a polite, user-facing fallback message in the user's language when something fails behind the scenes
 def _localized_error_message(language: str) -> str:
+    """Return a friendly fallback message with current prices in the user's language."""
     if language == "it":
-        return "Si è verificato un problema. Riprova tra poco."
+        return (
+            "Scusami, in questo momento sono un po' occupata e non riesco a risponderti subito. "
+                "Intanto ti lascio i prezzi: ricostruzione / allungamento unghie 45 €, manicure con gel 35 € e manicure senza smalto 20 €. "
+                "Scrivimi pure il giorno e l'orario che preferisci oppure riprova tra un attimo!"
+        )
     if language == "ru":
-        return "Произошла ошибка. Пожалуйста, попробуйте немного позже."
-    return "Something went wrong. Please try again shortly."
+        return (
+            "Извините, сейчас немного занята и не успела ответить сразу. "
+                "Пока напишу цены: наращивание ногтей — 45 €, маникюр с гелем — 35 €, маникюр без покрытия — 20 €. "
+                "Напишите, пожалуйста, удобные день и время или повторите сообщение через минутку!"
+        )
+    return (
+        "Sorry, I'm a little tied up right now and couldn't reply right away. "
+            "In the meantime, here are my prices: nail extensions €45, gel manicure €35, and manicure without polish €20. "
+            "Feel free to share your preferred day and time or try again in just a moment!"
+    )
 
 
 def _is_transient_gemini_error(error: APIError) -> bool:
@@ -218,19 +237,27 @@ def _is_transient_gemini_error(error: APIError) -> bool:
 
 
 async def _send_gemini_message(chat_session, message):
+    """Send a message to Gemini with retries and exponential backoff on transient errors."""
     for attempt in range(GEMINI_MAX_ATTEMPTS):
         try:
+            # Await the network call without blocking the event loop for other tasks.
             return await chat_session.send_message(message)
         except APIError as exc:
+            # Stop immediately if this was the final attempt or the error won't be fixed by retrying
+            # (e.g., invalid API key or malformed request).
             if (
                 attempt + 1 == GEMINI_MAX_ATTEMPTS
                 or not _is_transient_gemini_error(exc)
             ):
                 raise
+            # Wait with exponential backoff before retrying transient failures.
             await asyncio.sleep(GEMINI_RETRY_BASE_SECONDS * (2**attempt))
+    # Defensive fallback: the loop always returns or raises before reaching here.
     raise RuntimeError("Gemini retry loop ended unexpectedly.")
 
 
+# tracks recently seen update_ids and caps memory growth using a FIFO (First-In, First-Out) queue
+# pdate_id = Telegram's unique ID for that specific incoming webhook/update event
 def _mark_update_processed(update_id: int) -> bool:
     # Skip duplicate Telegram updates that are already in the recent cache.
     if update_id in processed_update_ids:
@@ -264,6 +291,7 @@ async def _send_telegram_message(
     response.raise_for_status()
     # Parse JSON and verify Telegram explicitly accepted the message (`ok` not False).
     result = response.json()
+    # Raise if the JSON payload isn't a dict or Telegram indicates failure ("ok": false)
     if not isinstance(result, dict) or result.get("ok") is False:
         raise RuntimeError("Telegram sendMessage request was not accepted.")
     return result
@@ -271,6 +299,7 @@ async def _send_telegram_message(
 
 # Checks whether an incoming Telegram chat_id matches configured admin chat ID
 def _is_admin_chat(chat_id: int) -> bool:
+    # Takes a Telegram chat_id (int) and returns True if it belongs to the admin chat, or False otherwise.
     return (
         settings.admin_telegram_chat_id is not None
         and chat_id == settings.admin_telegram_chat_id
@@ -303,7 +332,7 @@ def _store_admin_message_mapping(admin_message_id: int, client_chat_id: int) -> 
         admin_message_clients.pop(expired_message_id, None)
 
 
-# formats an incoming client message and sends a summary to your admin Telegram chat
+# formats an incoming client message and sends a summary to admin
 async def _forward_client_message(
     client: httpx.AsyncClient,
     bot_token: str,
@@ -319,11 +348,9 @@ async def _forward_client_message(
 
     # Build a readable sender label and optional @username line.
     sender = message.get("from", {})
-    first_name = sender.get("first_name", "")
-    last_name = sender.get("last_name", "")
-    full_name = " ".join(part for part in (first_name, last_name) if part).strip()
+    first_name = _first_name(sender.get("first_name"))
     username = sender.get("username")
-    sender_name = full_name or (f"@{username}" if username else "Unknown")
+    sender_name = first_name or (f"@{username}" if username else "Client")
     username_line = f"\nUsername: @{username}" if username else ""
 
     # Extract text or caption, with a fallback label for uncaptioned media.
@@ -353,7 +380,7 @@ async def _forward_client_message(
 async def _handle_admin_message(
     client: httpx.AsyncClient,
     bot_token: str,
-    message: dict,
+    message: dict, # incoming message sent by the admin
 ) -> None:
     # Find the message ID the admin replied to and look up the originating client.
     reply_to_message = message.get("reply_to_message") or {}
@@ -399,7 +426,7 @@ async def _send_location_if_configured(
 ) -> None:
     # Skip sending a map pin if either coordinate is missing (check `is None` so 0.0 stays valid).
     if settings.salon_latitude is None or settings.salon_longitude is None:
-        logger.warning("Salon coordinates are not configured; sending map link only.")
+        logger.warning("Studio coordinates are not configured; sending map link only.")
         return
 
     # POST latitude and longitude to Telegram's sendLocation endpoint.
@@ -413,6 +440,7 @@ async def _send_location_if_configured(
     )
     # Raise an HTTP error if Telegram rejects the request.
     response.raise_for_status()
+
 
 # collection of tools available to use in this chat session
 TELEGRAM_TOOLS = [
@@ -461,7 +489,7 @@ TELEGRAM_TOOLS = [
                     properties={
                         "service_id": types.Schema(
                             type=types.Type.INTEGER,
-                            description="ID of the requested salon service.",
+                            description="ID of the requested studio service.",
                         ),
                         "start_time_str": types.Schema(
                             type=types.Type.STRING,
@@ -469,7 +497,7 @@ TELEGRAM_TOOLS = [
                         ),
                         "client_name": types.Schema(
                             type=types.Type.STRING,
-                            description="Client's full name if not already on file.",
+                            description="Client's name if not already on file.",
                         ),
                         "client_phone": types.Schema(
                             type=types.Type.STRING,
@@ -513,6 +541,25 @@ TELEGRAM_TOOLS = [
                     required=["appointment_id", "start_time_str"],
                 ),
             ),
+            types.FunctionDeclaration(
+                name=CANCEL_BOOKING_TOOL,
+                description=(
+                    "Cancel one of the current Telegram user's upcoming "
+                    "appointments. Find upcoming appointments first, clarify "
+                    "which one if there are multiple, and only call after the "
+                    "client explicitly confirms cancellation."
+                ),
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "appointment_id": types.Schema(
+                            type=types.Type.INTEGER,
+                            description="ID of the appointment the client confirmed cancelling.",
+                        ),
+                    },
+                    required=["appointment_id"],
+                ),
+            ),
         ]
     )
 ]
@@ -548,6 +595,17 @@ async def check_nail_appointment_availability(
             "message": "The requested service does not exist.",
         }
 
+    if not crud.is_appointment_start_time_allowed(start_time):
+        return {
+            "available": False,
+            "service_id": service_id,
+            "start_time": start_time.isoformat(),
+            "message": (
+                "Appointments may start Monday through Sunday between 09:00 "
+                "and 19:00 Europe/Rome; 19:00 is the latest start time."
+            ),
+        }
+    # If the user is moving an existing appointment rather than creating a brand-new one:
     if appointment_id is not None:
         if telegram_user_id is None:
             return {
@@ -555,6 +613,7 @@ async def check_nail_appointment_availability(
                 "service_id": service_id,
                 "message": "Could not verify the appointment owner.",
             }
+        # doesn't need the user object itself—so use _ as a throwaway variable name to unpack and ignore the first item of the tuple
         _, upcoming_appointments = (
             await crud.get_upcoming_appointments_for_telegram_user(
                 db=db,
@@ -602,15 +661,20 @@ async def find_upcoming_appointments(
     db: DbSession,
     telegram_user_id: str | None,
 ) -> dict:
+    """Return a structured list of upcoming appointments for a Telegram user."""
+    # Without a Telegram user ID, we cannot match a client record.
     if telegram_user_id is None:
         return {"found": False, "appointments": []}
+    # Fetch upcoming bookings from the current Rome timestamp onward
     user, appointments = await crud.get_upcoming_appointments_for_telegram_user(
         db=db,
         telegram_user_id=telegram_user_id,
         now=datetime.now(ROME),
     )
+    # Return an empty result if no matching user exists in the database
     if user is None:
         return {"found": False, "appointments": []}
+    # Convert ORM appointment models into serializable dicts for the caller/LLM
     return {
         "found": bool(appointments),
         "appointments": [
@@ -626,6 +690,37 @@ async def find_upcoming_appointments(
     }
 
 
+async def cancel_booking(
+    db: DbSession,
+    telegram_user_id: str | None,
+    appointment_id: int,
+) -> str:
+    """Cancel an upcoming appointment after checking Telegram ownership."""
+    if not telegram_user_id or not telegram_user_id.strip():
+        return "I couldn't verify your profile, so I couldn't cancel that appointment."
+
+    appointment = await crud.cancel_upcoming_appointment_for_telegram_user(
+        db=db,
+        telegram_user_id=telegram_user_id,
+        appointment_id=appointment_id,
+        now=datetime.now(ROME),
+    )
+    if appointment is None:
+        return "I couldn't find that upcoming appointment on your profile."
+
+    start_time = appointment.start_time
+    local_start = (
+        start_time.replace(tzinfo=ROME)
+        if start_time.tzinfo is None
+        else start_time.astimezone(ROME)
+    )
+    service_name = appointment.service.name if appointment.service else "appointment"
+    return (
+        f"Success! Your {service_name} appointment on "
+        f"{local_start.strftime('%Y-%m-%d %H:%M')} (Europe/Rome) was cancelled."
+    )
+
+
 async def reschedule_booking(
     db: DbSession,
     telegram_user_id: str | None,
@@ -633,8 +728,10 @@ async def reschedule_booking(
     start_time_str: str,
     available_slots: set[tuple[int, str, int | None]],
 ) -> str:
+    """Reschedule a verified upcoming appointment for a Telegram user to a new time."""
+    # Require a linked Telegram user ID before looking up or modifying bookings.
     if telegram_user_id is None:
-        return "I couldn't verify your profile. Please contact the salon to reschedule."
+        return "I couldn't verify your profile, so I couldn't reschedule that appointment."
     user, appointments = await crud.get_upcoming_appointments_for_telegram_user(
         db=db,
         telegram_user_id=telegram_user_id,
@@ -642,6 +739,7 @@ async def reschedule_booking(
     )
     if user is None:
         return "I couldn't find a profile linked to this Telegram account."
+    # Ensure the requested appointment belongs to this user and is upcoming
     appointment = next(
         (item for item in appointments if item.id == appointment_id),
         None,
@@ -649,7 +747,13 @@ async def reschedule_booking(
     if appointment is None:
         return "I couldn't find that upcoming appointment on your profile."
 
+    # Verify that this exact service + time + appointment_id slot was recently checked.
     new_start_time = resolve_start_time(start_time_str)
+    if not crud.is_appointment_start_time_allowed(new_start_time):
+        return (
+            "Appointments may start Monday through Sunday between 09:00 and "
+            "19:00 Europe/Rome; 19:00 is the latest start time."
+        )
     slot_key = _slot_key(
         appointment.service_id,
         new_start_time.isoformat(),
@@ -671,11 +775,15 @@ async def reschedule_booking(
             ),
         )
     except crud.AppointmentConflictError:
+        # Guard against another booking taking the slot concurrently
         return "That time is no longer available. Please choose another time."
     if updated is None:
-        return "I couldn't update that appointment. Please contact the salon."
+        return "I couldn't update that appointment. Please contact directly to Lena."
+
+    # Consume the slot key so it cannot be reused
     available_slots.remove(slot_key)
 
+    # Normalize timestamps to Europe/Rome for clear human-readable output
     old_local = old_start_time.astimezone(ROME) if old_start_time.tzinfo else old_start_time.replace(tzinfo=ROME)
     new_local = updated.start_time.astimezone(ROME) if updated.start_time.tzinfo else updated.start_time.replace(tzinfo=ROME)
     return (
@@ -751,7 +859,7 @@ async def _handle_function_calls(
                         start_time_str=start_time_str,
                         client_name=(
                             args.get("client_name")
-                            or (profile.username if profile else "")
+                            or (_first_name(profile.username) if profile else "")
                         ),
                         client_phone=(
                             args.get("client_phone")
@@ -774,6 +882,15 @@ async def _handle_function_calls(
                     appointment_id=int(args["appointment_id"]),
                     start_time_str=args["start_time_str"],
                     available_slots=available_slots,
+                )
+                booking_result = result
+                booking_succeeded = result.startswith("Success!")
+            elif call.name == CANCEL_BOOKING_TOOL:
+                appointment_id = int(args["appointment_id"])
+                result = await cancel_booking(
+                    db=db,
+                    telegram_user_id=telegram_user_id,
+                    appointment_id=appointment_id,
                 )
                 booking_result = result
                 booking_succeeded = result.startswith("Success!")
@@ -847,7 +964,7 @@ async def book_nail_appointment(
     Args:
         service_id: The ID of the nail service being booked.
         start_time_str: The requested start time in ISO format (e.g., '2026-06-10T10:00:00').
-        client_name: Full name of the client.
+        client_name: Name of the client.
         client_phone: Phone number of the client.
     """
     start_time = resolve_start_time(start_time_str)
@@ -855,6 +972,12 @@ async def book_nail_appointment(
     service = await crud.get_service_by_id(db=db, service_id=service_id)
     if not service:
         return "Error: The requested service does not exist."
+
+    if not crud.is_appointment_start_time_allowed(start_time):
+        return (
+            "Appointments may start Monday through Sunday between 09:00 and "
+            "19:00 Europe/Rome; 19:00 is the latest start time."
+        )
 
     end_time = start_time + timedelta(minutes=service.duration)
 
@@ -867,6 +990,10 @@ async def book_nail_appointment(
 
     if not client_phone or not client_phone.strip():
         return "A valid client phone number is required to book an appointment."
+
+    client_name = _first_name(client_name)
+    if not client_name:
+        return "Please provide your first name to book an appointment."
 
     appointment_data = AppointmentCreate(
         service_id=service_id,
@@ -917,11 +1044,64 @@ def _chat_history_contents(messages: list[models.ChatMessage]) -> list[types.Con
     ]
 
 
+def _build_system_instruction(
+    current_local_time: datetime,
+    services_text: str,
+    profile=None,
+) -> str:
+    profile_context = (
+        f"\nKnown client first name: {_first_name(profile.username)}."
+        " Use the stored contact profile when booking; do not ask "
+        "for details already on file."
+        if profile
+        else ""
+    )
+    return (
+        "You are the virtual receptionist for "
+        f"the private home studio {settings.salon_name} in Rome.\n"
+        f"Current local date and time: "
+        f"{current_local_time.isoformat(timespec='minutes')} "
+        "(Europe/Rome). Resolve relative dates using this context; never "
+        "invent a past year. For a month/day without a year, use its next "
+        "occurrence on or after the current local date.\n"
+        "Working hours are Monday through Sunday, 09:00–19:00 Europe/Rome. "
+        "The latest allowed appointment start time is 19:00; do not offer "
+        "or book times outside these hours.\n"
+        f"Private home studio address: {settings.salon_address}\n"
+        f"Google Maps: {_google_maps_url()}\n"
+        f"Available services from our database:\n{services_text}\n"
+        f"{profile_context}\n\n"
+        "For every new booking, collect the service, date, time, first name only "
+        "(never ask for a surname or last name), "
+        "and phone number unless already available in the verified client "
+        "profile. Check availability before booking. Never confirm a "
+        "booking unless its tool reports success.\n"
+        "For rescheduling, first call "
+        f"`{FIND_UPCOMING_APPOINTMENTS_TOOL}`. If there are multiple "
+        "upcoming appointments, ask which one before continuing. For the "
+        "selected appointment, call "
+        f"`{CHECK_AVAILABILITY_TOOL}` with its appointment_id, service_id, "
+        "and requested new time. Only after the result confirms availability "
+        f"call `{RESCHEDULE_BOOKING_TOOL}` with that appointment ID and "
+        "time. Confirm both the previous and new times only after success.\n"
+        "For cancellations, first call "
+        f"`{FIND_UPCOMING_APPOINTMENTS_TOOL}`. If there are multiple "
+        "upcoming appointments, ask which one the client means. Clearly "
+        "repeat the selected service and date/time and obtain the client's "
+        "explicit confirmation before calling "
+        f"`{CANCEL_BOOKING_TOOL}`. Confirm cancellation only after success.\n"
+        "Do not treat availability from earlier user turns as current. "
+        "Answer address questions using the configured address and map."
+    )
+
+
 async def _process_client_turn(
     chat_id: int,
     telegram_user_id: str,
     user_text: str,
 ) -> None:
+    """Process one incoming client message, run Gemini/tools, and send the reply."""
+    # Detect language before the try block so error fallbacks match the user's language.
     language = _message_language(user_text)
     bot_token = settings.telegram_bot_token.get_secret_value()
     reply_text: str
@@ -935,6 +1115,7 @@ async def _process_client_turn(
                 db=db,
                 telegram_user_id=telegram_user_id,
             )
+            # Start a fresh chat session on first message, new local day, or after an idle gap.
             if (
                 chat_session is None
                 or active_chat_dates.get(chat_id) != current_local_date
@@ -957,41 +1138,12 @@ async def _process_client_turn(
                     f"({service.duration} min, €{service.price})"
                     for service in services_list
                 )
-                maps_url = _google_maps_url()
-                profile_context = (
-                    f"\nKnown client name: {profile.username}."
-                    " Use the stored contact profile when booking; do not ask "
-                    "for details already on file."
-                    if profile
-                    else ""
+                system_instruction = _build_system_instruction(
+                    current_local_time=current_local_time,
+                    services_text=services_text,
+                    profile=profile,
                 )
-                system_instruction = (
-                    "You are the virtual receptionist for "
-                    f"{settings.salon_name} in Rome.\n"
-                    f"Current local date and time: "
-                    f"{current_local_time.isoformat(timespec='minutes')} "
-                    "(Europe/Rome). Resolve relative dates using this context; never "
-                    "invent a past year. For a month/day without a year, use its next "
-                    "occurrence on or after the current local date.\n"
-                    f"Salon street address: {settings.salon_address}\n"
-                    f"Google Maps: {maps_url}\n"
-                    f"Available salon services from our database:\n{services_text}\n"
-                    f"{profile_context}\n\n"
-                    "For every new booking, collect the service, date, time, name, "
-                    "and phone number unless already available in the verified client "
-                    "profile. Check availability before booking. Never confirm a "
-                    "booking unless its tool reports success.\n"
-                    "For rescheduling, first call "
-                    f"`{FIND_UPCOMING_APPOINTMENTS_TOOL}`. If there are multiple "
-                    "upcoming appointments, ask which one before continuing. For the "
-                    "selected appointment, call "
-                    f"`{CHECK_AVAILABILITY_TOOL}` with its appointment_id, service_id, "
-                    "and requested new time. Only after the result confirms availability "
-                    f"call `{RESCHEDULE_BOOKING_TOOL}` with that appointment ID and "
-                    "time. Confirm both the previous and new times only after success.\n"
-                    "Do not treat availability from earlier user turns as current. "
-                    "Answer address questions using the configured salon address and map."
-                )
+                # Create an async Gemini chat with function calling enabled.
                 chat_session = gemini_client.aio.chats.create(
                     model="gemini-3.6-flash",
                     history=_chat_history_contents(history),
@@ -1008,12 +1160,14 @@ async def _process_client_turn(
                 active_chats[chat_id] = chat_session
                 active_chat_dates[chat_id] = current_local_date
 
+            # Persist the user's message before sending to Gemini
             await crud.save_chat_message(
                 db=db,
                 telegram_user_id=telegram_user_id,
                 role="user",
                 content=user_text,
             )
+            # Send message to Gemini and execute any requested function calls
             response = await _send_gemini_message(chat_session, user_text)
             response, booking_result, booking_succeeded = await _handle_function_calls(
                 response=response,
@@ -1022,6 +1176,7 @@ async def _process_client_turn(
                 telegram_user_id=telegram_user_id,
                 profile=profile,
             )
+            # Build final reply text, save assistant message, and record activity time.
             reply_text = _final_reply_text(
                 response=response,
                 booking_result=booking_result,
@@ -1035,9 +1190,11 @@ async def _process_client_turn(
             )
             active_chat_last_activity[chat_id] = datetime.now(ROME)
     except Exception:
+        # Log unexpected failures and fall back to a localized user-facing message
         logger.exception("Telegram conversation turn failed")
         reply_text = _localized_error_message(language)
 
+    # Deliver the final text response to Telegram via an async HTTP client
     try:
         async with httpx.AsyncClient() as client:
             await _send_telegram_message(client, bot_token, chat_id, reply_text)
@@ -1046,11 +1203,15 @@ async def _process_client_turn(
 
 
 async def _flush_message_batch(chat_id: int, telegram_user_id: str) -> None:
+    """Wait for the debounce window, collect buffered messages, and run one client turn."""
     try:
+        # Pause briefly so rapid consecutive messages from the same chat can group together
         await asyncio.sleep(MESSAGE_DEBOUNCE_SECONDS)
+        # Lock the buffer state for this chat so timer checks and popping are atomic
         buffer_lock = debounce_locks[chat_id]
         async with buffer_lock:
             current_task = asyncio.current_task()
+            # If a newer debounce task superseded this one, exit without flushing
             if debounce_tasks.get(chat_id) is not current_task:
                 return
             messages = pending_messages.pop(chat_id, [])
@@ -1068,18 +1229,24 @@ async def _flush_message_batch(chat_id: int, telegram_user_id: str) -> None:
                 user_text="\n".join(messages),
             )
     except asyncio.CancelledError:
+        # Never swallow task cancellation signals
         raise
     except Exception:
         logger.exception("Failed to flush Telegram message batch")
 
 
 async def _enqueue_message(chat_id: int, telegram_user_id: str, text: str) -> None:
+    """Append a message to the chat's debounce buffer and reset its flush timer."""
+    # Use a per-chat lock so buffer mutations and timer replacements stay atomic.
     buffer_lock = debounce_locks.setdefault(chat_id, asyncio.Lock())
     async with buffer_lock:
+        # Queue the incoming message text for the current batch
         pending_messages.setdefault(chat_id, []).append(text)
+        # Cancel any still-running timer so the debounce window resets on the latest message.
         previous_task = debounce_tasks.get(chat_id)
         if previous_task is not None and not previous_task.done():
             previous_task.cancel()
+        # Schedule a fresh debounce timer task for this chat
         debounce_tasks[chat_id] = asyncio.create_task(
             _flush_message_batch(chat_id, telegram_user_id)
         )

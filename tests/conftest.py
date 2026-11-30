@@ -14,6 +14,7 @@ if sys.platform == "win32":
 
 # Import app modules AFTER environment setup
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 import pytest
 import models
 from security import password_hash, create_access_token, get_current_admin
@@ -196,7 +197,11 @@ async def guest_client(
 
     # Assign user.id to the appointment
     token = uuid.uuid4().hex
-    now = datetime.now(timezone.utc)
+    now = (
+        datetime.now(ZoneInfo("Europe/Rome"))
+        .replace(hour=10, minute=0, second=0, microsecond=0)
+        + timedelta(days=1)
+    )
 
     # Seed the guest appointment in PostgreSQL
     appointment = models.Appointment(
@@ -303,4 +308,3 @@ async def login_user(
 def auth_header(token: str) -> dict[str, str]:
     # Formats the token into the standard "Bearer" format used in HTTP headers
     return {"Authorization": f"Bearer {token}"}
-

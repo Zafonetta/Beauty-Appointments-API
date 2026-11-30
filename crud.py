@@ -1,5 +1,6 @@
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
 from sqlalchemy import delete as sql_delete  # alias
 from sqlalchemy import func, select, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,6 +13,23 @@ from security import hash_password
 
 class AppointmentConflictError(Exception):
     """Raised when an appointment update would overlap another booking."""
+
+
+class AppointmentOutsideWorkingHoursError(AppointmentConflictError):
+    """Raised when an appointment starts outside the allowed local hours."""
+
+
+ROME = ZoneInfo("Europe/Rome")
+
+
+def is_appointment_start_time_allowed(start_time: datetime) -> bool:
+    """Whether an appointment starts between 09:00 and 19:00 Rome time."""
+    local_start = (
+        start_time.replace(tzinfo=ROME)
+        if start_time.tzinfo is None
+        else start_time.astimezone(ROME)
+    )
+    return time(9, 0) <= local_start.time().replace(tzinfo=None) <= time(19, 0)
 
 
 # Helper: Fetch user by case-insensitive username
@@ -443,6 +461,9 @@ async def check_appointment_conflict(
         buffer_min: int = settings.appointment_buffer_minutes,
         exclude_appointment_id: int | None = None,
 ) -> bool:
+    if not is_appointment_start_time_allowed(start_time):
+        return True
+
     buffer = timedelta(minutes=buffer_min)
     conditions = [
         models.Appointment.start_time < end_time + buffer,
@@ -551,6 +572,37 @@ async def delete_appointment(db: AsyncSession, appointment:models.Appointment) -
     await db.commit()
 
 
+async def cancel_upcoming_appointment_for_telegram_user(
+    db: AsyncSession,
+    telegram_user_id: str,
+    appointment_id: int,
+    now: datetime,
+) -> models.Appointment | None:
+    """Delete an upcoming appointment only when it belongs to this Telegram user."""
+    if not telegram_user_id.strip():
+        return None
+    user = await get_user_by_telegram_id(db, telegram_user_id)
+    if user is None:
+        return None
+
+    result = await db.execute(
+        select(models.Appointment)
+        .where(
+            models.Appointment.id == appointment_id,
+            models.Appointment.user_id == user.id,
+            models.Appointment.start_time >= now,
+        )
+        .options(selectinload(models.Appointment.service))
+    )
+    appointment = result.scalars().first()
+    if appointment is None:
+        return None
+
+    await db.delete(appointment)
+    await db.commit()
+    return appointment
+
+
 # Fetch an appointment only if it belongs to a service owned by admin_id
 async def get_appointment_by_id(db: AsyncSession, appointment_id: int, admin_id:int) -> models.Appointment | None:
     result = await db.execute(
@@ -558,7 +610,7 @@ async def get_appointment_by_id(db: AsyncSession, appointment_id: int, admin_id:
         .join(models.Appointment.service)  #  Explicit relationship join
         .where(
             models.Appointment.id == appointment_id,
-            models.Service.admin_id == admin_id,  # Scopes query to current admin's salon
+            models.Service.admin_id == admin_id,  # Scopes query to the current admin's studio
         )
     )
     return result.scalars().first()
@@ -590,6 +642,10 @@ async def update_appointment(
         target_start_time != appointment.start_time
         or target_service_id != appointment.service_id
     )
+    if schedule_changed and not is_appointment_start_time_allowed(target_start_time):
+        raise AppointmentOutsideWorkingHoursError(
+            "Appointment start time must be between 09:00 and 19:00 Europe/Rome."
+        )
     if schedule_changed and await check_appointment_conflict(
         db=db,
         start_time=target_start_time,

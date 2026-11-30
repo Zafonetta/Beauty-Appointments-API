@@ -29,7 +29,7 @@ class Settings(BaseSettings):
 # Telegram & AI Bot Settings
     telegram_bot_token: SecretStr
     gemini_api_key: SecretStr
-    salon_name: str = "Lena's nail service"
+    salon_name: str = "Lena's nails"
     salon_address: str = "Rome, Italy"
     salon_latitude: float | None = None
     salon_longitude: float | None = None

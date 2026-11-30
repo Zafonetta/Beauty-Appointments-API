@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 import pytest
 from fastapi import status, HTTPException
 from httpx import AsyncClient
@@ -13,11 +14,23 @@ from security import create_access_token
 from tests.conftest import guest_client
 
 
+def _rome_booking_time(days: int = 1, hour: int = 10) -> datetime:
+    return (
+        datetime.now(ZoneInfo("Europe/Rome"))
+        .replace(hour=hour, minute=0, second=0, microsecond=0)
+        + timedelta(days=days)
+    )
+
+
 # testing POST Endpoint: create an appointment
 @pytest.mark.asyncio
 async def test_create_appointment_success(client: AsyncClient, test_service: models.Service):
     """Test successful booking creation for a valid service and time slot."""
-    booking_time = datetime.now(timezone.utc) + timedelta(days=1)
+    booking_time = (
+        datetime.now(ZoneInfo("Europe/Rome"))
+        .replace(hour=10, minute=0, second=0, microsecond=0)
+        + timedelta(days=1)
+    )
     payload = {
         "service_id": test_service.id,
         "start_time": booking_time.isoformat(),
@@ -41,7 +54,11 @@ async def test_create_appointment(db_session, test_service, test_user):
     # Create the input schema payload expected by the endpoint
     new_appointment = schemas.AppointmentCreate(
         service_id=test_service.id,
-        start_time=datetime.now(timezone.utc),
+        start_time=(
+            datetime.now(ZoneInfo("Europe/Rome"))
+            .replace(hour=10, minute=0, second=0, microsecond=0)
+            + timedelta(days=1)
+        ),
         client_name="Elena Rossi",
         client_phone="+393123456709",
         client_email="elena@example.com"
@@ -80,6 +97,34 @@ async def test_create_appointment_unexisted_service(db_session, test_service, te
     assert exc_info.value.detail == "Service not found"
 
 
+@pytest.mark.asyncio
+async def test_create_appointment_rejects_outside_working_hours(monkeypatch):
+    async def get_service_by_id(**_kwargs):
+        return SimpleNamespace(duration=60)
+
+    async def unexpected_conflict_check(**_kwargs):
+        pytest.fail("Out-of-hours appointment must be rejected before conflict check.")
+
+    monkeypatch.setattr(crud, "get_service_by_id", get_service_by_id)
+    monkeypatch.setattr(
+        crud,
+        "check_appointment_conflict",
+        unexpected_conflict_check,
+    )
+    appointment = schemas.AppointmentCreate(
+        service_id=4,
+        start_time=datetime(2026, 12, 1, 8, 59, tzinfo=ZoneInfo("Europe/Rome")),
+        client_name="Elena",
+        client_phone="+393123456789",
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await appointments.create_appointment(db=object(), appointment=appointment)
+
+    assert exc_info.value.status_code == status.HTTP_409_CONFLICT
+    assert "09:00 and 19:00 Europe/Rome" in exc_info.value.detail
+
+
 # Unit test: create an appointment with conflict
 @pytest.mark.asyncio
 async def test_create_appointment_conflict(db_session, test_service, guest_client):
@@ -114,7 +159,11 @@ async def test_crud_check_appointment_conflict(
         test_user):
 
     # Establish a single base time to prevent microsecond drift
-    now = datetime.now(timezone.utc)
+    now = (
+        datetime.now(ZoneInfo("Europe/Rome"))
+        .replace(hour=10, minute=0, second=0, microsecond=0)
+        + timedelta(days=1)
+    )
 
     # Define time slot 1
     start_time_first = now + timedelta(hours=1)
@@ -436,7 +485,7 @@ async def test_get_guest_appointments(
         client: AsyncClient,
         test_service: models.Service
 ):
-    start_time = datetime.now(timezone.utc) + timedelta(days=1)
+    start_time = _rome_booking_time()
     end_time = start_time + timedelta (minutes = test_service.duration)
 
     # Create an appointment by guest
@@ -591,7 +640,7 @@ async def test_update_appointment_success_admin(
         test_service: models.Service):
     """Verify that an admin can successfully update appointment's date and start time."""
     # Create initial booking
-    booking_time = datetime.now(timezone.utc) + timedelta(days=1)
+    booking_time = _rome_booking_time()
     response = await client.post(
         "/api/appointments",
         json={
@@ -618,15 +667,15 @@ async def test_update_appointment_success_admin(
     assert data["start_time"] == new_start_time.isoformat().replace("+00:00", "Z")
 
 
-# Verify Admin B cannot update an appointment belonging to Admin A's salon
+# Verify Admin B cannot update an appointment belonging to Admin A's studio
 @pytest.mark.anyio
 async def test_cross_tenant_isolation_update_appointment(
-    test_service: models.Service,  # Belongs to Admin A (Salon A)
+    test_service: models.Service,  # Belongs to Admin A (Studio A)
     client: AsyncClient,           # Raw client
     db_session: AsyncSession,
 ):
     """Verify Admin B cannot update an appointment belonging to Admin A's service."""
-    # Seed Admin B (Salon B)
+    # Seed Admin B (Studio B)
     admin_b = models.Admin(email="admin_b@example.com", password_hash="pass_b")
     db_session.add(admin_b)
     await db_session.commit()
@@ -679,7 +728,7 @@ async def test_update_appointment_admin_success(
 
     # Update a start time of appointment
     updated_appointment = schemas.AppointmentUpdate(
-        start_time= datetime.now(timezone.utc),
+        start_time=_rome_booking_time(),
         service_id=appointment.service_id,
     )
     result = await appointments.update_appointment_admin(
@@ -744,7 +793,7 @@ async def test_update_appointment_admin_failed(
         test_service: models.Service
 ):
     # Create initial booking with valid service id
-    booking_time = datetime.now(timezone.utc) + timedelta(days=1)
+    booking_time = _rome_booking_time()
     response = await client.post(
         "/api/appointments",
         json={
@@ -775,7 +824,7 @@ async def test_update_appointment_unauthorized(
         other_auth_client: AsyncClient
 ):
     # Create initial booking
-    booking_time = datetime.now(timezone.utc) + timedelta(days=1)
+    booking_time = _rome_booking_time()
     response = await client.post(
         "/api/appointments",
         json={
@@ -803,7 +852,7 @@ async def test_update_appointment_admin_invalid(
         test_service: models.Service,
 ):
     """Verify sending invalid data types triggers Pydantic 422 validation error."""
-    booking_time = datetime.now(timezone.utc) + timedelta(days=1)
+    booking_time = _rome_booking_time()
     response = await client.post(
         "/api/appointments",
         json={
@@ -830,7 +879,7 @@ async def test_crud_appointment_update(
         db_session: AsyncSession, guest_client: AsyncClient,
 ):
     appointment = guest_client.appointment
-    new_start_time = datetime.now(timezone.utc)
+    new_start_time = _rome_booking_time()
 
     appointment_update=schemas.AppointmentUpdate(
         start_time=new_start_time,
@@ -868,7 +917,7 @@ async def test_update_appointment_success_user(
 ):
     """Verify that a logged-in user can successfully update their appointment's start time."""
     # Create initial booking (strip microseconds for clean ISO string matching)
-    booking_time = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
+    booking_time = _rome_booking_time()
     response = await auth_client.post(
         "/api/appointments",
         json={
@@ -919,7 +968,7 @@ async def test_update_appointment_user_success(
 
     # Update an appointment
     updated_appointment = schemas.AppointmentUpdate(
-        start_time=datetime.now(timezone.utc)+ timedelta(days=1),
+        start_time=_rome_booking_time(),
         service_id=test_service.id,
     )
 
@@ -983,7 +1032,7 @@ async def test_update_appointment_user_forbidden(
         other_auth_client: AsyncClient,
         test_service: models.Service,
 ):
-    booking_time = datetime.now(timezone.utc) + timedelta(days=1)
+    booking_time = _rome_booking_time()
     response = await auth_client.post(
         "/api/appointments",
         json={
@@ -1010,7 +1059,7 @@ async def test_update_appointment_user_unauthorized(
         client: AsyncClient,
         test_service: models.Service,
 ):
-    booking_time = datetime.now(timezone.utc) + timedelta(days=1)
+    booking_time = _rome_booking_time(hour=13)
     response = await client.post(
         "/api/appointments",
         json={
@@ -1037,7 +1086,7 @@ async def test_update_appointment_failed(
         client: AsyncClient,
         test_service: models.Service
 ):
-    booking_time = datetime.now(timezone.utc) + timedelta(days=1)
+    booking_time = _rome_booking_time()
     response = await client.post(
         "/api/appointments",
         json={
@@ -1066,7 +1115,7 @@ async def test_update_appointment_invalid(
         client: AsyncClient,
         test_service: models.Service,
 ):
-    booking_time = datetime.now(timezone.utc) + timedelta(days=1)
+    booking_time = _rome_booking_time()
     response = await client.post(
         "/api/appointments",
         json={
@@ -1094,7 +1143,7 @@ async def test_update_appointment_success_guest(
         guest_client: AsyncClient,
         test_service: models.Service,
     ):
-    booking_time = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
+    booking_time = _rome_booking_time(hour=13)
     response = await guest_client.post(
         "/api/appointments",
         json={
@@ -1160,7 +1209,7 @@ async def test_get_appointments_admin(
 ):
 
     # Create a guest booking
-    booking_time_guest = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
+    booking_time_guest = _rome_booking_time()
     response = await client.post(
             "/api/appointments",
             json={
@@ -1174,7 +1223,7 @@ async def test_get_appointments_admin(
     assert response.status_code == status.HTTP_201_CREATED
 
     # Create a user booking (authenticated client)
-    booking_time_user = (datetime.now(timezone.utc) + timedelta(days=1, hours=2)).replace(microsecond=0)
+    booking_time_user = _rome_booking_time(hour=12)
     res_user = await auth_client.post(
             "/api/appointments",
             json={
@@ -1555,15 +1604,15 @@ async def test_delete_appointment_admin_success(
     assert response.status_code == status.HTTP_204_NO_CONTENT
 
 
-# Verify Admin B cannot delete an appointment belonging to Admin A's salon
+# Verify Admin B cannot delete an appointment belonging to Admin A's studio
 @pytest.mark.anyio
 async def test_cross_tenant_isolation(
-    test_service: models.Service,  # Belongs to Admin A (Salon A)
+    test_service: models.Service,  # Belongs to Admin A (Studio A)
     client: AsyncClient,           # Raw client
     db_session: AsyncSession,
 ):
     """Verify Admin B cannot delete an appointment belonging to Admin A's service."""
-    # Seed Admin B (Salon B)
+    # Seed Admin B (Studio B)
     admin_b = models.Admin(email="admin_b@example.com", password_hash="pass_b")
     db_session.add(admin_b)
     await db_session.commit()

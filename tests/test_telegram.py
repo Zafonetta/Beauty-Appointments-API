@@ -55,6 +55,83 @@ def test_resolve_start_time_replaces_past_year_and_uses_rome_timezone():
     assert resolved == datetime(2026, 12, 10, 10, 30, tzinfo=telegram.ROME)
 
 
+@pytest.mark.parametrize(
+    ("hour", "minute", "expected"),
+    [
+        (8, 59, False),
+        (9, 0, True),
+        (19, 0, True),
+        (19, 1, False),
+    ],
+)
+def test_working_hours_use_rome_start_time(hour, minute, expected):
+    start_time = datetime(
+        2026,
+        12,
+        6,
+        hour,
+        minute,
+        tzinfo=telegram.ROME,
+    )
+    assert telegram.crud.is_appointment_start_time_allowed(start_time) is expected
+
+
+@pytest.mark.parametrize(
+    "start_time_str",
+    [
+        "2026-12-01T08:59:00+01:00",
+        "2026-12-01T19:01:00+01:00",
+    ],
+)
+@pytest.mark.asyncio
+async def test_availability_rejects_starts_outside_working_hours(
+    monkeypatch, start_time_str
+):
+    async def get_service_by_id(**_kwargs):
+        return SimpleNamespace(duration=60)
+
+    async def unexpected_conflict_check(**_kwargs):
+        pytest.fail("Out-of-hours starts must be rejected before the DB check.")
+
+    monkeypatch.setattr(telegram.crud, "get_service_by_id", get_service_by_id)
+    monkeypatch.setattr(
+        telegram.crud,
+        "check_appointment_conflict",
+        unexpected_conflict_check,
+    )
+
+    result = await telegram.check_nail_appointment_availability(
+        service_id=4,
+        start_time_str=start_time_str,
+        db=object(),
+    )
+
+    assert result["available"] is False
+    assert "09:00" in result["message"]
+    assert "19:00" in result["message"]
+
+
+@pytest.mark.parametrize("hour", [9, 19])
+@pytest.mark.asyncio
+async def test_availability_allows_working_hours_boundaries(monkeypatch, hour):
+    async def get_service_by_id(**_kwargs):
+        return SimpleNamespace(duration=60)
+
+    async def no_conflict(**_kwargs):
+        return False
+
+    monkeypatch.setattr(telegram.crud, "get_service_by_id", get_service_by_id)
+    monkeypatch.setattr(telegram.crud, "check_appointment_conflict", no_conflict)
+
+    result = await telegram.check_nail_appointment_availability(
+        service_id=4,
+        start_time_str=f"2026-12-06T{hour:02d}:00:00+01:00",
+        db=object(),
+    )
+
+    assert result["available"] is True
+
+
 def _function_call(name, args):
     return SimpleNamespace(name=name, args=args)
 
@@ -203,6 +280,41 @@ async def test_booking_rechecks_database_conflict(monkeypatch):
     assert "already booked" in result
 
 
+@pytest.mark.parametrize(
+    "start_time_str",
+    [
+        "2026-12-01T08:59:00+01:00",
+        "2026-12-01T19:01:00+01:00",
+    ],
+)
+@pytest.mark.asyncio
+async def test_booking_rejects_starts_outside_working_hours(
+    monkeypatch, start_time_str
+):
+    async def get_service_by_id(**_kwargs):
+        return SimpleNamespace(duration=60)
+
+    async def unexpected_conflict_check(**_kwargs):
+        pytest.fail("Out-of-hours starts must not reach appointment creation.")
+
+    monkeypatch.setattr(telegram.crud, "get_service_by_id", get_service_by_id)
+    monkeypatch.setattr(
+        telegram.crud,
+        "check_appointment_conflict",
+        unexpected_conflict_check,
+    )
+
+    result = await telegram.book_nail_appointment(
+        service_id=4,
+        start_time_str=start_time_str,
+        client_name="Elena Rossi",
+        client_phone="+393123456789",
+        db=object(),
+    )
+
+    assert result.startswith("Appointments may start")
+
+
 @pytest.mark.asyncio
 async def test_booking_creates_guest_without_email(monkeypatch):
     observed = {}
@@ -245,8 +357,10 @@ async def test_booking_creates_guest_without_email(monkeypatch):
     )
 
     assert result.startswith("Success!")
+    assert observed["client_name"] == "Elena"
     assert observed["client_email"] is None
     assert observed["appointment"].client_email is None
+    assert observed["appointment"].client_name == "Elena"
 
 
 @pytest.mark.asyncio
@@ -441,22 +555,26 @@ async def test_location_request_sends_localized_address_and_pin(
         "longitude": 12.5,
     }
     if expected_language == "it":
-        assert "si trova" in message_payload["text"]
+        assert "Studio privato" in message_payload["text"]
     elif expected_language == "ru":
-        assert "находится" in message_payload["text"]
+        assert "Частная домашняя студия" in message_payload["text"]
     else:
-        assert "is located" in message_payload["text"]
+        assert "private home studio" in message_payload["text"]
 
 
 @pytest.mark.asyncio
 async def test_location_uses_explicit_maps_url(monkeypatch):
     monkeypatch.setattr(telegram.settings, "salon_name", "Lena Nail Studio")
     monkeypatch.setattr(telegram.settings, "salon_address", "Via Roma 12, Rome")
-    monkeypatch.setattr(telegram.settings, "google_maps_url", "https://maps.example/salon")
+    monkeypatch.setattr(
+        telegram.settings,
+        "google_maps_url",
+        "https://maps.example/private-studio",
+    )
 
     message = telegram._localized_location_message("en")
 
-    assert "https://maps.example/salon" in message
+    assert "https://maps.example/private-studio" in message
     assert "google.com/maps/search" not in message
 
 
@@ -558,7 +676,7 @@ async def test_exhausted_gemini_503_sends_localized_fallback(monkeypatch):
     )
 
     sent_text = _FakeTelegramClient.instances[0].requests[0][1]["text"]
-    assert sent_text == "Произошла ошибка. Пожалуйста, попробуйте немного позже."
+    assert sent_text == telegram._localized_error_message("ru")
     assert "raw overload details" not in sent_text
 
 
@@ -588,7 +706,7 @@ async def test_database_failure_sends_localized_fallback_without_details(monkeyp
     )
 
     sent_text = _FakeTelegramClient.instances[0].requests[0][1]["text"]
-    assert sent_text == "Si è verificato un problema. Riprova tra poco."
+    assert sent_text == telegram._localized_error_message("it")
     assert "SECRET SQL" not in sent_text
 
 
@@ -717,6 +835,51 @@ async def test_reschedule_refuses_unchecked_time(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start_time_str",
+    [
+        "2026-12-05T08:59:00+01:00",
+        "2026-12-05T19:01:00+01:00",
+    ],
+)
+async def test_reschedule_rejects_starts_outside_working_hours(
+    monkeypatch, start_time_str
+):
+    appointment = SimpleNamespace(
+        id=42,
+        service_id=7,
+        start_time=datetime(2026, 12, 1, 10, 0, tzinfo=telegram.ROME),
+        end_time=datetime(2026, 12, 1, 11, 0, tzinfo=telegram.ROME),
+        service=SimpleNamespace(name="Manicure"),
+    )
+
+    async def get_upcoming(**_kwargs):
+        return SimpleNamespace(id=5), [appointment]
+
+    async def unexpected_update(**_kwargs):
+        pytest.fail("Out-of-hours starts must not be persisted.")
+
+    monkeypatch.setattr(
+        telegram.crud,
+        "get_upcoming_appointments_for_telegram_user",
+        get_upcoming,
+    )
+    monkeypatch.setattr(telegram.crud, "update_appointment", unexpected_update)
+
+    result = await telegram.reschedule_booking(
+        db=object(),
+        telegram_user_id="123",
+        appointment_id=42,
+        start_time_str=start_time_str,
+        available_slots={
+            telegram._slot_key(7, start_time_str, 42),
+        },
+    )
+
+    assert result.startswith("Appointments may start")
+
+
+@pytest.mark.asyncio
 async def test_reschedule_function_loop_requires_lookup_then_availability(monkeypatch):
     events = []
     new_time = "2026-12-05T11:00:00+01:00"
@@ -832,6 +995,233 @@ async def test_crud_update_appointment_rejects_conflict_without_mutating(monkeyp
 
     assert observed["exclude_appointment_id"] == 42
     assert appointment.start_time == old_start
+
+
+@pytest.mark.asyncio
+async def test_crud_update_appointment_rejects_outside_working_hours(monkeypatch):
+    import crud
+
+    old_start = datetime(2026, 12, 1, 10, 0, tzinfo=telegram.ROME)
+    appointment = SimpleNamespace(
+        id=42,
+        service_id=7,
+        start_time=old_start,
+        end_time=old_start + telegram.timedelta(minutes=60),
+    )
+
+    class FakeDB:
+        async def get(self, _model, _service_id):
+            return SimpleNamespace(duration=60)
+
+    async def unexpected_conflict_check(**_kwargs):
+        pytest.fail("Out-of-hours updates must be rejected before conflict lookup.")
+
+    monkeypatch.setattr(
+        crud,
+        "check_appointment_conflict",
+        unexpected_conflict_check,
+    )
+    with pytest.raises(crud.AppointmentOutsideWorkingHoursError):
+        await crud.update_appointment(
+            db=FakeDB(),
+            appointment=appointment,
+            appointment_update=telegram.schemas.AppointmentUpdate(
+                start_time=datetime(2026, 12, 5, 19, 1, tzinfo=telegram.ROME)
+            ),
+        )
+
+    assert appointment.start_time == old_start
+
+
+@pytest.mark.asyncio
+async def test_crud_cancel_deletes_only_an_owned_upcoming_appointment(monkeypatch):
+    import crud
+
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=telegram.ROME)
+    appointment = SimpleNamespace(
+        id=42,
+        user_id=77,
+        start_time=datetime(2026, 12, 1, 10, 0, tzinfo=telegram.ROME),
+        service=SimpleNamespace(name="Manicure"),
+    )
+    async def get_user(_db, telegram_user_id):
+        assert telegram_user_id == "123"
+        return SimpleNamespace(id=77)
+
+    monkeypatch.setattr(crud, "get_user_by_telegram_id", get_user)
+
+    class FakeDB:
+        def __init__(self, match, expected_appointment_id):
+            self.match = match
+            self.expected_appointment_id = expected_appointment_id
+            self.deleted = []
+            self.committed = False
+
+        async def execute(self, statement):
+            compiled = statement.compile()
+            params = compiled.params
+            assert self.expected_appointment_id in params.values()
+            assert 77 in params.values()
+            assert now in params.values()
+            item = appointment if self.match else None
+            return SimpleNamespace(
+                scalars=lambda: SimpleNamespace(first=lambda: item)
+            )
+
+        async def delete(self, item):
+            self.deleted.append(item)
+
+        async def commit(self):
+            self.committed = True
+
+    valid_db = FakeDB(match=True, expected_appointment_id=42)
+    cancelled = await crud.cancel_upcoming_appointment_for_telegram_user(
+        db=valid_db,
+        telegram_user_id="123",
+        appointment_id=42,
+        now=now,
+    )
+    assert cancelled is appointment
+    assert valid_db.deleted == [appointment]
+    assert valid_db.committed is True
+
+    for appointment_id in (41, 42):
+        unauthorized_or_missing_db = FakeDB(
+            match=False,
+            expected_appointment_id=appointment_id,
+        )
+        cancelled = await crud.cancel_upcoming_appointment_for_telegram_user(
+            db=unauthorized_or_missing_db,
+            telegram_user_id="123",
+            appointment_id=appointment_id,
+            now=now,
+        )
+        assert cancelled is None
+        assert unauthorized_or_missing_db.deleted == []
+        assert unauthorized_or_missing_db.committed is False
+
+
+@pytest.mark.asyncio
+async def test_cancel_booking_confirmation_uses_rome_time_and_service(monkeypatch):
+    appointment = SimpleNamespace(
+        id=42,
+        start_time=datetime(2026, 12, 1, 9, 0, tzinfo=telegram.ROME),
+        service=SimpleNamespace(name="Manicure"),
+    )
+    observed = {}
+
+    async def cancel(**kwargs):
+        observed.update(kwargs)
+        return appointment
+
+    monkeypatch.setattr(
+        telegram.crud,
+        "cancel_upcoming_appointment_for_telegram_user",
+        cancel,
+    )
+    result = await telegram.cancel_booking(
+        db=object(),
+        telegram_user_id="123",
+        appointment_id=42,
+    )
+
+    assert observed["telegram_user_id"] == "123"
+    assert observed["appointment_id"] == 42
+    assert "Manicure" in result
+    assert "2026-12-01 09:00 (Europe/Rome)" in result
+
+
+@pytest.mark.asyncio
+async def test_cancel_tool_requires_telegram_identity():
+    class Chat:
+        async def send_message(self, _message):
+            return SimpleNamespace(function_calls=[], text="Okay.")
+
+    response, result, succeeded = await telegram._handle_function_calls(
+        response=SimpleNamespace(
+            function_calls=[
+                _function_call(
+                    telegram.CANCEL_BOOKING_TOOL,
+                    {"appointment_id": 42},
+                )
+            ],
+            text=None,
+        ),
+        chat_session=Chat(),
+        db=object(),
+    )
+
+    assert "couldn't verify your profile" in result
+    assert succeeded is False
+    assert telegram._final_reply_text(response, result, succeeded) == result
+
+
+@pytest.mark.asyncio
+async def test_cancel_tool_finds_then_cancels_selected_appointment(monkeypatch):
+    events = []
+
+    async def find_appointments(**_kwargs):
+        events.append("find")
+        return {"found": True, "appointments": [{"appointment_id": 42}]}
+
+    async def cancel(**kwargs):
+        events.append(("cancel", kwargs["appointment_id"]))
+        return "Success! Your appointment was cancelled."
+
+    monkeypatch.setattr(telegram, "find_upcoming_appointments", find_appointments)
+    monkeypatch.setattr(telegram, "cancel_booking", cancel)
+
+    class Chat:
+        def __init__(self):
+            self.responses = [
+                SimpleNamespace(
+                    function_calls=[
+                        _function_call(telegram.CANCEL_BOOKING_TOOL, {"appointment_id": 42})
+                    ],
+                    text=None,
+                ),
+                SimpleNamespace(function_calls=[], text="It was cancelled."),
+            ]
+
+        async def send_message(self, _message):
+            return self.responses.pop(0)
+
+    response, result, succeeded = await telegram._handle_function_calls(
+        response=SimpleNamespace(
+            function_calls=[
+                _function_call(telegram.FIND_UPCOMING_APPOINTMENTS_TOOL, {})
+            ],
+            text=None,
+        ),
+        chat_session=Chat(),
+        db=object(),
+        telegram_user_id="123",
+    )
+
+    assert events == ["find", ("cancel", 42)]
+    assert result == "Success! Your appointment was cancelled."
+    assert succeeded is True
+    assert response.text == "It was cancelled."
+
+
+def test_system_instruction_uses_private_studio_and_first_name_only(monkeypatch):
+    monkeypatch.setattr(telegram.settings, "salon_name", "Lena Private Studio")
+    monkeypatch.setattr(telegram.settings, "salon_address", "Via Roma 12, Rome")
+    profile = SimpleNamespace(username="Elena Rossi")
+
+    prompt = telegram._build_system_instruction(
+        current_local_time=datetime(2026, 11, 30, 20, 0, tzinfo=telegram.ROME),
+        services_text="- Manicure",
+        profile=profile,
+    )
+
+    assert "Monday through Sunday, 09:00–19:00 Europe/Rome" in prompt
+    assert "latest allowed appointment start time is 19:00" in prompt
+    assert "Known client first name: Elena." in prompt
+    assert "Elena Rossi" not in prompt
+    assert "salon" not in prompt.casefold()
+    assert "first name only" in prompt
+    assert "surname" in prompt
 
 
 @pytest.mark.asyncio
@@ -960,11 +1350,44 @@ async def test_client_message_forwarding_stores_admin_to_client_mapping(monkeypa
     forwarded_url, forwarded_payload = client_requests[0]
     assert forwarded_url.endswith("/sendMessage")
     assert forwarded_payload["chat_id"] == 9001
-    assert "Elena Rossi" in forwarded_payload["text"]
+    assert "Name: Elena" in forwarded_payload["text"]
+    assert "Rossi" not in forwarded_payload["text"]
     assert "@elena" in forwarded_payload["text"]
     assert "Client chat_id: 456" in forwarded_payload["text"]
     assert "Can someone help me?" in forwarded_payload["text"]
     assert telegram.admin_message_clients[100] == client_chat_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sender", "expected_label"),
+    [
+        ({"id": 789, "username": "elena"}, "@elena"),
+        ({"id": 789}, "Client"),
+    ],
+)
+async def test_forward_sender_label_falls_back_to_username_or_client(
+    monkeypatch,
+    sender,
+    expected_label,
+):
+    _FakeTelegramClient.instances.clear()
+    monkeypatch.setattr(telegram.settings, "admin_telegram_chat_id", 9001)
+    monkeypatch.setattr(telegram.settings, "forward_client_messages_to_admin", True)
+    fake_client = _FakeTelegramClient()
+
+    await telegram._forward_client_message(
+        client=fake_client,
+        bot_token="test-token",
+        message={
+            "chat": {"id": 456},
+            "from": sender,
+            "text": "Question",
+        },
+    )
+
+    forwarded_text = fake_client.requests[0][1]["text"]
+    assert f"Name: {expected_label}" in forwarded_text
 
 
 @pytest.mark.asyncio
