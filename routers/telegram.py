@@ -1145,7 +1145,7 @@ async def _process_client_turn(
                 )
                 # Create an async Gemini chat with function calling enabled.
                 chat_session = gemini_client.aio.chats.create(
-                    model="gemini-3.6-flash",
+                    model=settings.gemini_model,
                     history=_chat_history_contents(history),
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
