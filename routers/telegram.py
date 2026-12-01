@@ -11,7 +11,7 @@ from fastapi import Request, APIRouter
 import crud
 from config import settings
 from google import genai
-from google.genai.errors import APIError
+from google.genai.errors import APIError, ClientError, ServerError
 from google.genai import types
 import models
 from schemas import AppointmentCreate
@@ -23,6 +23,8 @@ router = APIRouter()
 
 logger = logging.getLogger(__name__) # Module-scoped logger to trace events/errors by file in Cloud Run logs
 ROME = ZoneInfo("Europe/Rome") # Rome timezone (automatically adjusts for summer/winter daylight saving)
+GEMINI_MODEL = settings.gemini_model
+GEMINI_FALLBACK_MODEL = settings.gemini_fallback_model
 GEMINI_MAX_ATTEMPTS = 3 # Max total tries when calling Gemini before giving up on transient errors (e.g. 503)
 GEMINI_RETRY_BASE_SECONDS = 0.5 # Base wait (0.5s) between retry attempts to ease load on Gemini
 UPDATE_ID_CACHE_SIZE = 10_000 # Max recent Telegram update_ids kept in memory to skip duplicate webhooks
@@ -254,6 +256,33 @@ async def _send_gemini_message(chat_session, message):
             await asyncio.sleep(GEMINI_RETRY_BASE_SECONDS * (2**attempt))
     # Defensive fallback: the loop always returns or raises before reaching here.
     raise RuntimeError("Gemini retry loop ended unexpectedly.")
+
+
+def _create_chat_session(
+    model_name: str,
+    history: list[types.Content],
+    system_instruction: str,
+):
+    """Create a Gemini chat with the bot's standard tools and calling policy."""
+    return gemini_client.aio.chats.create(
+        model=model_name,
+        history=history,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            tools=TELEGRAM_TOOLS,
+            tool_config=types.ToolConfig(
+                function_calling_config=types.FunctionCallingConfig(mode="AUTO")
+            ),
+        ),
+    )
+
+
+def _should_fallback_gemini_model(error: APIError) -> bool:
+    return (
+        isinstance(error, ServerError) and error.code == 503
+    ) or (
+        isinstance(error, ClientError) and error.code == 429
+    )
 
 
 # tracks recently seen update_ids and caps memory growth using a FIFO (First-In, First-Out) queue
@@ -1110,55 +1139,36 @@ async def _process_client_turn(
         async with AsyncSessionLocal() as db:
             current_local_time = datetime.now(ROME)
             current_local_date = current_local_time.date()
-            chat_session = active_chats.get(chat_id)
             profile = await crud.get_user_by_telegram_id(
                 db=db,
                 telegram_user_id=telegram_user_id,
             )
-            # Start a fresh chat session on first message, new local day, or after an idle gap.
-            if (
-                chat_session is None
-                or active_chat_dates.get(chat_id) != current_local_date
-                or (
-                    active_chat_last_activity.get(chat_id) is not None
-                    and current_local_time - active_chat_last_activity[chat_id]
-                    >= CHAT_SESSION_GAP
-                )
-            ):
-                history = await crud.get_recent_chat_messages(
-                    db=db,
-                    telegram_user_id=telegram_user_id,
-                    now=current_local_time,
-                    limit=CHAT_HISTORY_LIMIT,
-                    session_gap=CHAT_SESSION_GAP,
-                )
-                services_list, _ = await crud.get_services(db=db)
-                services_text = "\n".join(
-                    f"- {service.name}: service_id = {service.id} "
-                    f"({service.duration} min, €{service.price})"
-                    for service in services_list
-                )
-                system_instruction = _build_system_instruction(
-                    current_local_time=current_local_time,
-                    services_text=services_text,
-                    profile=profile,
-                )
-                # Create an async Gemini chat with function calling enabled.
-                chat_session = gemini_client.aio.chats.create(
-                    model=settings.gemini_model,
-                    history=_chat_history_contents(history),
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        tools=TELEGRAM_TOOLS,
-                        tool_config=types.ToolConfig(
-                            function_calling_config=types.FunctionCallingConfig(
-                                mode="AUTO"
-                            )
-                        ),
-                    ),
-                )
-                active_chats[chat_id] = chat_session
-                active_chat_dates[chat_id] = current_local_date
+            history = await crud.get_recent_chat_messages(
+                db=db,
+                telegram_user_id=telegram_user_id,
+                now=current_local_time,
+                limit=CHAT_HISTORY_LIMIT,
+                session_gap=CHAT_SESSION_GAP,
+            )
+            services_list, _ = await crud.get_services(db=db)
+            services_text = "\n".join(
+                f"- {service.name}: service_id = {service.id} "
+                f"({service.duration} min, €{service.price})"
+                for service in services_list
+            )
+            system_instruction = _build_system_instruction(
+                current_local_time=current_local_time,
+                services_text=services_text,
+                profile=profile,
+            )
+            history_contents = _chat_history_contents(history)
+            chat_session = _create_chat_session(
+                model_name=GEMINI_MODEL,
+                history=history_contents,
+                system_instruction=system_instruction,
+            )
+            active_chats[chat_id] = chat_session
+            active_chat_dates[chat_id] = current_local_date
 
             # Persist the user's message before sending to Gemini
             await crud.save_chat_message(
@@ -1168,7 +1178,24 @@ async def _process_client_turn(
                 content=user_text,
             )
             # Send message to Gemini and execute any requested function calls
-            response = await _send_gemini_message(chat_session, user_text)
+            try:
+                response = await _send_gemini_message(chat_session, user_text)
+            except APIError as exc:
+                if not _should_fallback_gemini_model(exc):
+                    raise
+                logger.warning(
+                    "Primary Gemini model %s failed with %s; retrying with fallback model %s.",
+                    GEMINI_MODEL,
+                    exc.code,
+                    GEMINI_FALLBACK_MODEL,
+                )
+                chat_session = _create_chat_session(
+                    model_name=GEMINI_FALLBACK_MODEL,
+                    history=history_contents,
+                    system_instruction=system_instruction,
+                )
+                active_chats[chat_id] = chat_session
+                response = await _send_gemini_message(chat_session, user_text)
             response, booking_result, booking_succeeded = await _handle_function_calls(
                 response=response,
                 chat_session=chat_session,

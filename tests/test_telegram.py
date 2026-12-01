@@ -509,6 +509,33 @@ class _FakeRequest:
         return self.body
 
 
+def _mock_telegram_turn_database(monkeypatch, *, services=None):
+    class FakeDB:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    async def get_profile(**_kwargs):
+        return None
+
+    async def get_history(**_kwargs):
+        return []
+
+    async def get_services(**_kwargs):
+        return services or [], 0
+
+    async def save_message(**_kwargs):
+        return None
+
+    monkeypatch.setattr(telegram, "AsyncSessionLocal", FakeDB)
+    monkeypatch.setattr(telegram.crud, "get_user_by_telegram_id", get_profile)
+    monkeypatch.setattr(telegram.crud, "get_recent_chat_messages", get_history)
+    monkeypatch.setattr(telegram.crud, "get_services", get_services)
+    monkeypatch.setattr(telegram.crud, "save_chat_message", save_message)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("text", "expected_language"),
@@ -631,43 +658,181 @@ async def test_gemini_503_is_retried_with_backoff(monkeypatch):
     assert delays == [0.5, 1.0]
 
 
+def test_gemini_fallback_error_filter_handles_503_and_429():
+    from google.genai.errors import ClientError, ServerError
+
+    assert telegram._should_fallback_gemini_model(
+        ServerError(503, {"error": {"message": "unavailable"}})
+    )
+    assert telegram._should_fallback_gemini_model(
+        ClientError(429, {"error": {"message": "rate limited"}})
+    )
+    assert not telegram._should_fallback_gemini_model(
+        ServerError(500, {"error": {"message": "internal error"}})
+    )
+
+
+def test_create_chat_session_configures_tools_and_auto_calling(monkeypatch):
+    observed = {}
+    expected_session = object()
+
+    class Chats:
+        def create(self, **kwargs):
+            observed.update(kwargs)
+            return expected_session
+
+    monkeypatch.setattr(
+        telegram,
+        "gemini_client",
+        SimpleNamespace(aio=SimpleNamespace(chats=Chats())),
+    )
+    history = [SimpleNamespace(role="user", parts=[])]
+
+    session = telegram._create_chat_session(
+        model_name="gemini-test",
+        history=history,
+        system_instruction="System prompt",
+    )
+
+    assert session is expected_session
+    assert observed["model"] == "gemini-test"
+    assert observed["history"] == history
+    assert observed["config"].system_instruction == "System prompt"
+    assert observed["config"].tools == telegram.TELEGRAM_TOOLS
+    assert (
+        observed["config"]
+        .tool_config.function_calling_config.mode
+        == "AUTO"
+    )
+
+
 @pytest.mark.asyncio
-async def test_exhausted_gemini_503_sends_localized_fallback(monkeypatch):
+async def test_process_turn_uses_primary_gemini_model(monkeypatch):
+    _FakeTelegramClient.instances.clear()
+    monkeypatch.setattr(telegram.httpx, "AsyncClient", _FakeTelegramClient)
+    monkeypatch.setattr(telegram.settings, "telegram_bot_token", SecretStr("test-token"))
+    _mock_telegram_turn_database(monkeypatch)
+    created_sessions = []
+
+    def create_session(**kwargs):
+        created_sessions.append(kwargs)
+        return object()
+
+    async def send_message(chat_session, message):
+        assert message == "Hello"
+        assert chat_session is created_sessions[0]["session"]
+        return SimpleNamespace(function_calls=[], text="Hi there.")
+
+    original_create = create_session
+
+    def create_session_with_instance(**kwargs):
+        session = object()
+        kwargs["session"] = session
+        original_create(**kwargs)
+        return session
+
+    monkeypatch.setattr(
+        telegram,
+        "_create_chat_session",
+        create_session_with_instance,
+    )
+    monkeypatch.setattr(telegram, "_send_gemini_message", send_message)
+
+    await telegram._process_client_turn(
+        chat_id=123,
+        telegram_user_id="123",
+        user_text="Hello",
+    )
+
+    assert created_sessions[0]["model_name"] == "gemini-3.5-flash-lite"
+    assert created_sessions[0]["history"] == []
+    assert "Working hours" in created_sessions[0]["system_instruction"]
+    assert _FakeTelegramClient.instances[0].requests[0][1]["text"] == "Hi there."
+
+
+@pytest.mark.asyncio
+async def test_process_turn_falls_back_to_secondary_model_on_primary_503(monkeypatch):
     from google.genai.errors import ServerError
 
     _FakeTelegramClient.instances.clear()
     monkeypatch.setattr(telegram.httpx, "AsyncClient", _FakeTelegramClient)
     monkeypatch.setattr(telegram.settings, "telegram_bot_token", SecretStr("test-token"))
+    _mock_telegram_turn_database(monkeypatch)
 
-    class UnavailableChat:
-        async def send_message(self, _message):
+    history = [SimpleNamespace(role="user", content="Earlier question")]
+    monkeypatch.setattr(
+        telegram.crud,
+        "get_recent_chat_messages",
+        lambda **_kwargs: None,
+    )
+
+    async def get_history(**_kwargs):
+        return history
+
+    monkeypatch.setattr(telegram.crud, "get_recent_chat_messages", get_history)
+    created_sessions = []
+    sessions = []
+
+    def create_session(**kwargs):
+        session = object()
+        created_sessions.append(kwargs)
+        sessions.append(session)
+        return session
+
+    sends = []
+
+    async def send_message(chat_session, message):
+        sends.append((chat_session, message))
+        if chat_session is sessions[0]:
             raise ServerError(
                 503,
                 {"error": {"status": "UNAVAILABLE", "message": "raw overload details"}},
             )
+        return SimpleNamespace(function_calls=[], text="Fallback replied.")
 
-    async def no_wait(_delay):
-        return None
+    monkeypatch.setattr(telegram, "_create_chat_session", create_session)
+    monkeypatch.setattr(telegram, "_send_gemini_message", send_message)
 
-    class FakeDB:
-        async def __aenter__(self):
-            return self
+    await telegram._process_client_turn(
+        chat_id=124,
+        telegram_user_id="124",
+        user_text="Hello again",
+    )
 
-        async def __aexit__(self, *_args):
-            return None
+    assert [item["model_name"] for item in created_sessions] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+    ]
+    assert created_sessions[0]["history"] == created_sessions[1]["history"]
+    assert created_sessions[0]["system_instruction"] == created_sessions[1]["system_instruction"]
+    assert sends == [(sessions[0], "Hello again"), (sessions[1], "Hello again")]
+    assert telegram.active_chats[124] is sessions[1]
+    assert _FakeTelegramClient.instances[0].requests[0][1]["text"] == "Fallback replied."
 
-    async def get_profile(**_kwargs):
-        return None
 
-    async def save_message(**_kwargs):
-        return None
+@pytest.mark.asyncio
+async def test_both_gemini_models_failing_sends_localized_fallback(monkeypatch):
+    from google.genai.errors import ServerError
 
-    monkeypatch.setattr(telegram.asyncio, "sleep", no_wait)
-    monkeypatch.setattr(telegram, "AsyncSessionLocal", FakeDB)
-    monkeypatch.setattr(telegram.crud, "get_user_by_telegram_id", get_profile)
-    monkeypatch.setattr(telegram.crud, "save_chat_message", save_message)
-    telegram.active_chats[124] = UnavailableChat()
-    telegram.active_chat_dates[124] = datetime.now(telegram.ROME).date()
+    _FakeTelegramClient.instances.clear()
+    monkeypatch.setattr(telegram.httpx, "AsyncClient", _FakeTelegramClient)
+    monkeypatch.setattr(telegram.settings, "telegram_bot_token", SecretStr("test-token"))
+    _mock_telegram_turn_database(monkeypatch)
+    sessions = []
+
+    def create_session(**_kwargs):
+        session = object()
+        sessions.append(session)
+        return session
+
+    async def send_message(_chat_session, _message):
+        raise ServerError(
+            503,
+            {"error": {"status": "UNAVAILABLE", "message": "raw overload details"}},
+        )
+
+    monkeypatch.setattr(telegram, "_create_chat_session", create_session)
+    monkeypatch.setattr(telegram, "_send_gemini_message", send_message)
 
     await telegram._process_client_turn(
         chat_id=124,
@@ -678,7 +843,7 @@ async def test_exhausted_gemini_503_sends_localized_fallback(monkeypatch):
     sent_text = _FakeTelegramClient.instances[0].requests[0][1]["text"]
     assert sent_text == telegram._localized_error_message("ru")
     assert "raw overload details" not in sent_text
-
+    assert telegram.active_chats[124] is sessions[1]
 
 @pytest.mark.asyncio
 async def test_database_failure_sends_localized_fallback_without_details(monkeypatch):
@@ -699,6 +864,15 @@ async def test_database_failure_sends_localized_fallback_without_details(monkeyp
             return None
 
     monkeypatch.setattr(telegram, "AsyncSessionLocal", FailedDB)
+
+    async def get_profile(**_kwargs):
+        return None
+
+    async def get_history(**_kwargs):
+        return []
+
+    monkeypatch.setattr(telegram.crud, "get_user_by_telegram_id", get_profile)
+    monkeypatch.setattr(telegram.crud, "get_recent_chat_messages", get_history)
     await telegram._process_client_turn(
         chat_id=123,
         telegram_user_id="123",

@@ -36,7 +36,8 @@ class Settings(BaseSettings):
     google_maps_url: str | None = None
     admin_telegram_chat_id: int | None = None
     forward_client_messages_to_admin: bool = True
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_fallback_model: str = "gemini-3.8-flash"
 
 # Mail Settings
 mail_server: str = "localhost"  # To send an email, our Python backend must log into a mail server (mail provider)
