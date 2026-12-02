@@ -29,9 +29,41 @@ GEMINI_MAX_ATTEMPTS = 3 # Max total tries when calling Gemini before giving up o
 GEMINI_RETRY_BASE_SECONDS = 0.5 # Base wait (0.5s) between retry attempts to ease load on Gemini
 UPDATE_ID_CACHE_SIZE = 10_000 # Max recent Telegram update_ids kept in memory to skip duplicate webhooks
 ADMIN_FORWARD_CACHE_SIZE = 10_000 # Max recent admin-forwarded message mappings kept in memory for replies
-MESSAGE_DEBOUNCE_SECONDS = 3.5
+MESSAGE_DEBOUNCE_SECONDS = 3.5 # When a client sends multiple short messages in a row
 CHAT_HISTORY_LIMIT = 12
 CHAT_SESSION_GAP = timedelta(hours=12)
+
+# Welcome message when client /start bot
+WELCOME_MESSAGES = {
+    "it": (
+        "Ciao e benvenuta nel mio studio privato a Roma 70 (Via Adolfo Consolini, 48)! "
+        "Ricevo dal lunedì alla domenica dalle 09:00 alle 19:00.\n"
+        "Prezzi: ricostruzione unghie €45, manicure gel €35, manicure semplice senza smalto €20.\n"
+        "Che trattamento, giorno e orario preferisci, e come ti chiami?"
+    ),
+    "ru": (
+        "Привет и добро пожаловать в мою частную студию в районе Roma 70 (Via Adolfo Consolini, 48)! "
+        "Работаю пн–вс с 09:00 до 19:00.\n"
+        "Прайс: наращивание ногтей €45, гелевый маникюр €35, маникюр без покрытия €20.\n"
+        "Какая услуга, день и время вам подходят, и как вас зовут?"
+    ),
+    "en": (
+        "Welcome to my private home studio in Roma 70 (Via Adolfo Consolini, 48)! "
+        "I'm open Monday–Sunday from 09:00 to 19:00.\n"
+        "Prices: nail extensions €45, gel manicure €35, manicure without polish €20.\n"
+        "Which service, day, and time would you like, and what is your first name?"
+    ),
+}
+
+
+def _get_welcome_message(language_code: str | None) -> str:
+    lang = (language_code or "").lower()
+    if lang.startswith("ru"):
+        return WELCOME_MESSAGES["ru"]
+    if lang.startswith("it"):
+        return WELCOME_MESSAGES["it"]
+    return WELCOME_MESSAGES["en"]
+
 
 # Initialize Gemini client
 gemini_client = genai.Client(api_key=settings.gemini_api_key.get_secret_value())
@@ -1338,6 +1370,20 @@ async def telegram_webhook(request: Request, db: DbSession):
             logger.exception("Failed to forward client message to admin")
 
     if not user_text:
+        return {"ok": True}
+
+    # welcome text when new user /start the bot
+    if user_text == "/start" or user_text.startswith("/start "):
+        from_user = message.get("from") or {}
+        welcome_text = _get_welcome_message(from_user.get("language_code"))
+        async with httpx.AsyncClient() as client:
+            await _send_telegram_message(
+                client,
+                bot_token,
+                chat_id,
+                text=welcome_text,
+            )
+
         return {"ok": True}
 
     if _is_location_request(user_text):

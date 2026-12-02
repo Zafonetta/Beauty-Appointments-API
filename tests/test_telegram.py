@@ -1,8 +1,11 @@
 from datetime import date, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from pydantic import SecretStr
+from sentry_sdk.integrations import httpx
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from routers import telegram
@@ -1633,3 +1636,63 @@ def test_database_engine_has_connection_health_pool_settings():
     assert isinstance(engine, AsyncEngine)
     assert engine.pool._pre_ping is True
     assert engine.pool._recycle > 0
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("language_code", "expected_lang"),
+    [
+        ("it", "it"),
+        ("it-IT", "it"),
+        ("ru", "ru"),
+        ("ru-RU", "ru"),
+        ("en", "en"),
+        ("en-US", "en"),
+        (None, "en"),
+    ],
+)
+async def test_start_command_sends_localized_welcome_without_enqueue(
+    language_code: str | None,
+    expected_lang: str,
+) -> None:
+    payload = {
+        "update_id": 9001,
+        "message": {
+            "message_id": 1,
+            "chat": {"id": 123456, "type": "private"},
+            "from": {
+                "id": 123456,
+                "first_name": "TestUser",
+                "language_code": language_code,
+            },
+            "text": "/start",
+        },
+    }
+
+    request = MagicMock()
+    request.json = AsyncMock(return_value=payload)
+    db_mock = MagicMock()
+
+    mock_client = MagicMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+
+    with (
+        patch.object(telegram, "_mark_update_processed", return_value=True),
+        patch.object(telegram, "httpx") as mock_httpx,
+        patch.object(
+            telegram, "_send_telegram_message", new_callable=AsyncMock
+        ) as mock_send,
+        patch.object(
+            telegram, "_enqueue_message", new_callable=AsyncMock
+        ) as mock_enqueue,
+    ):
+        mock_httpx.AsyncClient.return_value = mock_client
+
+        result = await telegram.telegram_webhook(request, db_mock)
+
+    assert result == {"ok": True}
+    mock_send.assert_awaited_once()
+    sent_args, sent_kwargs = mock_send.await_args
+    sent_text = sent_kwargs.get("text") if "text" in sent_kwargs else sent_args[3]
+    assert sent_text == telegram.WELCOME_MESSAGES[expected_lang]
+    mock_enqueue.assert_not_awaited()
