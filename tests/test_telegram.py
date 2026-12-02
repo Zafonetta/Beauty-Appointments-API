@@ -1,6 +1,7 @@
 from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -419,7 +420,9 @@ async def test_availability_check_uses_service_duration_and_database_conflicts(
     monkeypatch.setattr(
         telegram.crud, "check_appointment_conflict", check_appointment_conflict
     )
-    start_time = datetime.fromisoformat("2026-12-01T10:00:00+01:00")
+
+    rome_tz = ZoneInfo("Europe/Rome")
+    start_time = datetime(2026, 12, 10, 10, 0, tzinfo=rome_tz)
 
     result = await telegram.check_nail_appointment_availability(
         service_id=4,
