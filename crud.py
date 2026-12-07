@@ -459,16 +459,20 @@ async def check_appointment_conflict(
         start_time: datetime,
         end_time: datetime,
         buffer_min: int = settings.appointment_buffer_minutes,
+        # # Optional ID of an appointment being rescheduled so it doesn't conflict with itself.
         exclude_appointment_id: int | None = None,
 ) -> bool:
+    # checks start_time (whether it starts between 09:00 and 19:00
     if not is_appointment_start_time_allowed(start_time):
-        return True
+        return True # reports a conflict so the slot cannot be booked/used
 
     buffer = timedelta(minutes=buffer_min)
     conditions = [
         models.Appointment.start_time < end_time + buffer,
         models.Appointment.end_time + buffer > start_time,
     ]
+    # When rescheduling an existing booking, ignore its own row in the database;
+    # otherwise it could overlap its old time slot and falsely look like a conflict.
     if exclude_appointment_id is not None:
         conditions.append(models.Appointment.id != exclude_appointment_id)
     result = await db.execute(
@@ -477,6 +481,7 @@ async def check_appointment_conflict(
     )
     existing_appointment = result.scalars().first()
 
+    # True if a conflicting appointment was found, False if none was found.
     return existing_appointment is not None
 
 

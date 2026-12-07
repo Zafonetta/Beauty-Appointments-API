@@ -161,9 +161,11 @@ async def test_function_call_flow_checks_availability_before_booking(monkeypatch
         return "Success! Appointment successfully booked."
 
     monkeypatch.setattr(
-        telegram, "check_nail_appointment_availability", check_availability
+        telegram.agent_module,
+        "check_nail_appointment_availability",
+        check_availability,
     )
-    monkeypatch.setattr(telegram, "book_nail_appointment", book_appointment)
+    monkeypatch.setattr(telegram.agent_module, "book_nail_appointment", book_appointment)
 
     class ChatSession:
         def __init__(self, responses):
@@ -535,7 +537,7 @@ def _mock_telegram_turn_database(monkeypatch, *, services=None):
     async def save_message(**_kwargs):
         return None
 
-    monkeypatch.setattr(telegram, "AsyncSessionLocal", FakeDB)
+    monkeypatch.setattr(telegram.webhook_module, "AsyncSessionLocal", FakeDB)
     monkeypatch.setattr(telegram.crud, "get_user_by_telegram_id", get_profile)
     monkeypatch.setattr(telegram.crud, "get_recent_chat_messages", get_history)
     monkeypatch.setattr(telegram.crud, "get_services", get_services)
@@ -692,6 +694,11 @@ def test_create_chat_session_configures_tools_and_auto_calling(monkeypatch):
         "gemini_client",
         SimpleNamespace(aio=SimpleNamespace(chats=Chats())),
     )
+    monkeypatch.setattr(
+        telegram.agent_module,
+        "gemini_client",
+        telegram.gemini_client,
+    )
     history = [SimpleNamespace(role="user", parts=[])]
 
     session = telegram._create_chat_session(
@@ -738,11 +745,11 @@ async def test_process_turn_uses_primary_gemini_model(monkeypatch):
         return session
 
     monkeypatch.setattr(
-        telegram,
+        telegram.webhook_module,
         "_create_chat_session",
         create_session_with_instance,
     )
-    monkeypatch.setattr(telegram, "_send_gemini_message", send_message)
+    monkeypatch.setattr(telegram.webhook_module, "_send_gemini_message", send_message)
 
     await telegram._process_client_turn(
         chat_id=123,
@@ -796,8 +803,8 @@ async def test_process_turn_falls_back_to_secondary_model_on_primary_503(monkeyp
             )
         return SimpleNamespace(function_calls=[], text="Fallback replied.")
 
-    monkeypatch.setattr(telegram, "_create_chat_session", create_session)
-    monkeypatch.setattr(telegram, "_send_gemini_message", send_message)
+    monkeypatch.setattr(telegram.webhook_module, "_create_chat_session", create_session)
+    monkeypatch.setattr(telegram.webhook_module, "_send_gemini_message", send_message)
 
     await telegram._process_client_turn(
         chat_id=124,
@@ -837,8 +844,8 @@ async def test_both_gemini_models_failing_sends_localized_fallback(monkeypatch):
             {"error": {"status": "UNAVAILABLE", "message": "raw overload details"}},
         )
 
-    monkeypatch.setattr(telegram, "_create_chat_session", create_session)
-    monkeypatch.setattr(telegram, "_send_gemini_message", send_message)
+    monkeypatch.setattr(telegram.webhook_module, "_create_chat_session", create_session)
+    monkeypatch.setattr(telegram.webhook_module, "_send_gemini_message", send_message)
 
     await telegram._process_client_turn(
         chat_id=124,
@@ -869,7 +876,7 @@ async def test_database_failure_sends_localized_fallback_without_details(monkeyp
         async def __aexit__(self, *_args):
             return None
 
-    monkeypatch.setattr(telegram, "AsyncSessionLocal", FailedDB)
+    monkeypatch.setattr(telegram.webhook_module, "AsyncSessionLocal", FailedDB)
 
     async def get_profile(**_kwargs):
         return None
@@ -893,12 +900,12 @@ async def test_database_failure_sends_localized_fallback_without_details(monkeyp
 @pytest.mark.asyncio
 async def test_debounce_batches_messages_for_one_user(monkeypatch):
     batches = []
-    monkeypatch.setattr(telegram, "MESSAGE_DEBOUNCE_SECONDS", 0.02)
+    monkeypatch.setattr(telegram.webhook_module, "MESSAGE_DEBOUNCE_SECONDS", 0.02)
 
     async def record_turn(chat_id, telegram_user_id, user_text):
         batches.append((chat_id, telegram_user_id, user_text))
 
-    monkeypatch.setattr(telegram, "_process_client_turn", record_turn)
+    monkeypatch.setattr(telegram.webhook_module, "_process_client_turn", record_turn)
 
     await telegram._enqueue_message(100, "100", "Hello")
     await telegram.asyncio.sleep(0.005)
@@ -911,12 +918,12 @@ async def test_debounce_batches_messages_for_one_user(monkeypatch):
 @pytest.mark.asyncio
 async def test_debounce_keeps_clients_in_separate_batches(monkeypatch):
     batches = []
-    monkeypatch.setattr(telegram, "MESSAGE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr(telegram.webhook_module, "MESSAGE_DEBOUNCE_SECONDS", 0.01)
 
     async def record_turn(chat_id, telegram_user_id, user_text):
         batches.append((chat_id, telegram_user_id, user_text))
 
-    monkeypatch.setattr(telegram, "_process_client_turn", record_turn)
+    monkeypatch.setattr(telegram.webhook_module, "_process_client_turn", record_turn)
 
     await telegram._enqueue_message(100, "100", "Client one")
     await telegram._enqueue_message(200, "200", "Client two")
@@ -932,8 +939,17 @@ async def test_debounce_keeps_clients_in_separate_batches(monkeypatch):
 async def test_reschedule_requires_slot_check_and_confirms_old_and_new_times(
     monkeypatch,
 ):
-    old_start = datetime(2026, 12, 1, 10, 0, tzinfo=telegram.ROME)
-    new_start = datetime(2026, 12, 5, 11, 0, tzinfo=telegram.ROME)
+    today = datetime.now(telegram.ROME).date()
+    old_start = datetime.combine(
+        today + telegram.timedelta(days=2),
+        datetime.min.time().replace(hour=10),
+        tzinfo=telegram.ROME,
+    )
+    new_start = datetime.combine(
+        today + telegram.timedelta(days=5),
+        datetime.min.time().replace(hour=11),
+        tzinfo=telegram.ROME,
+    )
     appointment = SimpleNamespace(
         id=42,
         service_id=7,
@@ -969,8 +985,8 @@ async def test_reschedule_requires_slot_check_and_confirms_old_and_new_times(
     )
 
     assert result.startswith("Success!")
-    assert "2026-12-01 10:00" in result
-    assert "2026-12-05 11:00" in result
+    assert old_start.strftime("%Y-%m-%d 10:00") in result
+    assert new_start.strftime("%Y-%m-%d 11:00") in result
     assert checked_slots == set()
 
 
@@ -1078,11 +1094,13 @@ async def test_reschedule_function_loop_requires_lookup_then_availability(monkey
         assert telegram._slot_key(7, new_time, 42) in kwargs["available_slots"]
         return "Success! Rescheduled appointment #42."
 
-    monkeypatch.setattr(telegram, "find_upcoming_appointments", find_appointments)
+    monkeypatch.setattr(telegram.agent_module, "find_upcoming_appointments", find_appointments)
     monkeypatch.setattr(
-        telegram, "check_nail_appointment_availability", check_availability
+        telegram.agent_module,
+        "check_nail_appointment_availability",
+        check_availability,
     )
-    monkeypatch.setattr(telegram, "reschedule_booking", reschedule)
+    monkeypatch.setattr(telegram.agent_module, "reschedule_booking", reschedule)
 
     class Chat:
         def __init__(self):
@@ -1348,8 +1366,8 @@ async def test_cancel_tool_finds_then_cancels_selected_appointment(monkeypatch):
         events.append(("cancel", kwargs["appointment_id"]))
         return "Success! Your appointment was cancelled."
 
-    monkeypatch.setattr(telegram, "find_upcoming_appointments", find_appointments)
-    monkeypatch.setattr(telegram, "cancel_booking", cancel)
+    monkeypatch.setattr(telegram.agent_module, "find_upcoming_appointments", find_appointments)
+    monkeypatch.setattr(telegram.agent_module, "cancel_booking", cancel)
 
     class Chat:
         def __init__(self):
@@ -1402,6 +1420,8 @@ def test_system_instruction_uses_private_studio_and_first_name_only(monkeypatch)
     assert "salon" not in prompt.casefold()
     assert "first name only" in prompt
     assert "surname" in prompt
+    assert "ask which day and time they prefer" in prompt
+    assert "Do not invent, choose, or offer a specific time" in prompt
 
 
 @pytest.mark.asyncio
@@ -1491,7 +1511,7 @@ async def test_client_message_forwarding_stores_admin_to_client_mapping(monkeypa
     async def discard_client_turn(**_kwargs):
         return None
 
-    monkeypatch.setattr(telegram, "_enqueue_message", discard_client_turn)
+    monkeypatch.setattr(telegram.webhook_module, "_enqueue_message", discard_client_turn)
 
     class Chat:
         async def send_message(self, _text):
@@ -1680,13 +1700,13 @@ async def test_start_command_sends_localized_welcome_without_enqueue(
     mock_client.__aexit__ = AsyncMock(return_value=None)
 
     with (
-        patch.object(telegram, "_mark_update_processed", return_value=True),
-        patch.object(telegram, "httpx") as mock_httpx,
+        patch.object(telegram.webhook_module, "_mark_update_processed", return_value=True),
+        patch.object(telegram.webhook_module, "httpx") as mock_httpx,
         patch.object(
-            telegram, "_send_telegram_message", new_callable=AsyncMock
+            telegram.webhook_module, "_send_telegram_message", new_callable=AsyncMock
         ) as mock_send,
         patch.object(
-            telegram, "_enqueue_message", new_callable=AsyncMock
+            telegram.webhook_module, "_enqueue_message", new_callable=AsyncMock
         ) as mock_enqueue,
     ):
         mock_httpx.AsyncClient.return_value = mock_client
