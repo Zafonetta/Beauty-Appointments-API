@@ -9,13 +9,9 @@ GEMINI_MODEL = settings.gemini_model
 GEMINI_FALLBACK_MODEL = settings.gemini_fallback_model
 
 UPDATE_ID_CACHE_SIZE = 10_000 # Max recent Telegram update_ids kept in memory to skip duplicate webhooks
-
 ADMIN_FORWARD_CACHE_SIZE = 10_000 # Max recent admin-forwarded message mappings kept in memory for replies
-
 MESSAGE_DEBOUNCE_SECONDS = 3.5 # When a client sends multiple short messages in a row
-
 CHAT_HISTORY_LIMIT = 12
-
 CHAT_SESSION_GAP = timedelta(hours=12)
 
 WELCOME_MESSAGES = {
@@ -41,9 +37,11 @@ WELCOME_MESSAGES = {
 
 GEMINI_MAX_ATTEMPTS = 3
 GEMINI_RETRY_BASE_SECONDS = 0.5
-
 MAX_FUNCTION_CALL_ROUNDS = 5
 
+# Regex matching English and Italian booking-confirmation words so the response guard
+# can detect when Gemini claims an appointment is booked/confirmed without a real
+# verified booking result from the backend tool.
 UNVERIFIED_BOOKING_CONFIRMATION = re.compile(
     r"\b(?:booked|reserved|scheduled|confirmed|"
     r"prenotat[oaie]?|confermat[oaie]?|fissat[oaie]?)\b",
@@ -59,36 +57,23 @@ def _get_welcome_message(language_code: str | None) -> str:
     return WELCOME_MESSAGES["en"]
 
 active_chats = {} # Maps Telegram chat_id -> active chat session in RAM (resets on restart)
-
 active_chat_dates: dict[int, date] = {} # Maps Telegram chat_id -> last Rome calendar date tracked for that chat
-
 active_chat_last_activity: dict[int, datetime] = {} # last message timestamp
-
 processed_update_ids: set[int] = set() # Fast O(1) lookup set of recent Telegram webhook update_ids to skip retries
-
 processed_update_order: deque[int] = deque() # FIFO double-ended queue to evict oldest update_ids past cache limit
-
 admin_message_clients: dict[int, int] = {} # Maps admin chat message_id -> client chat_id so admin replies route back
-
 admin_message_order: deque[int] = deque() # FIFO double-ended queue to evict oldest admin reply mappings past limit
-
 pending_messages: dict[int, list[str]] = {}
-
 debounce_tasks: dict[int, asyncio.Task] = {}
-
 debounce_locks: dict[int, asyncio.Lock] = {} # buffers rapid messages briefly before calling Gemini once
-
 turn_locks: dict[int, asyncio.Lock] = {} # serializes Gemini/tool execution per chat_id so turns don't overlap.
 
 CHECK_AVAILABILITY_TOOL = "check_nail_appointment_availability"
-
 BOOK_APPOINTMENT_TOOL = "book_nail_appointment"
-
 FIND_UPCOMING_APPOINTMENTS_TOOL = "find_upcoming_appointments"
-
 RESCHEDULE_BOOKING_TOOL = "reschedule_booking"
-
 CANCEL_BOOKING_TOOL = "cancel_booking"
+
 
 def _message_language(text: str) -> str:
     if re.search(r"[\u0400-\u04ff]", text):
@@ -102,9 +87,11 @@ def _message_language(text: str) -> str:
         return "it"
     return "en"
 
+
 def _first_name(value: str | None) -> str:
     """Keep only the first whitespace-separated name component."""
     return value.strip().split(maxsplit=1)[0] if value and value.strip() else ""
+
 
 def _localized_error_message(language: str) -> str:
     """Return a friendly fallback message with current prices in the user's language."""

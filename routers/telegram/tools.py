@@ -32,6 +32,7 @@ def resolve_upcoming_date(
             return candidate
     raise ValueError(f"No valid upcoming date for month={month}, day={day}")
 
+
 def resolve_start_time(start_time_str: str, now: datetime | None = None) -> datetime:
     """Normalize a tool-requested timestamp to Europe/Rome and repair past years."""
     # Use passed `now` (e.g., in tests) or get the current time in Rome.
@@ -68,6 +69,7 @@ def resolve_start_time(start_time_str: str, now: datetime | None = None) -> date
     # Return the Clean datetime
     return requested
 
+
 def _google_maps_url() -> str:
     # Return a custom/preconfigured Google Maps URL right away if one is set and non-empty.
     if settings.google_maps_url and settings.google_maps_url.strip():
@@ -76,6 +78,7 @@ def _google_maps_url() -> str:
     query = f"{settings.salon_name} {settings.salon_address}".strip()
     # URL-encode query parameters so spaces and special characters form a valid Maps link.
     return f"https://www.google.com/maps/search/?{urlencode({'api': '1', 'query': query})}"
+
 
 def _is_location_request(text: str) -> bool:
     # lowercase normalization (normalizing accented/special letters)
@@ -108,6 +111,7 @@ def _is_location_request(text: str) -> bool:
     # Checks if any string in location_phrases appears as a substring inside normalized
     return any(phrase in normalized for phrase in location_phrases)
 
+
 def _localized_location_message(language: str) -> str:
     maps_url = _google_maps_url()
     if language == "it":
@@ -115,6 +119,7 @@ def _localized_location_message(language: str) -> str:
     if language == "ru":
         return f"Частная домашняя студия {settings.salon_name}, адрес: {settings.salon_address}.\nКарта: {maps_url}"
     return f"{settings.salon_name} private home studio is at {settings.salon_address}.\nMap: {maps_url}"
+
 
 def _slot_key(
     service_id: int,
@@ -213,6 +218,7 @@ async def check_nail_appointment_availability(
         ),
     }
 
+
 async def find_upcoming_appointments(
     db: DbSession,
     telegram_user_id: str | None,
@@ -245,6 +251,7 @@ async def find_upcoming_appointments(
         ],
     }
 
+
 async def cancel_booking(
     db: DbSession,
     telegram_user_id: str | None,
@@ -269,6 +276,7 @@ async def cancel_booking(
         f"Success! Your {service_name} appointment on "
         f"{local_start.strftime('%Y-%m-%d %H:%M')} (Europe/Rome) was cancelled."
     )
+
 
 async def reschedule_booking(
     db: DbSession,
@@ -340,6 +348,7 @@ async def reschedule_booking(
         f"{old_local.strftime('%Y-%m-%d %H:%M')} to "
         f"{new_local.strftime('%Y-%m-%d %H:%M')} (Europe/Rome)."
     )
+
 
 async def book_nail_appointment(
         service_id: int,

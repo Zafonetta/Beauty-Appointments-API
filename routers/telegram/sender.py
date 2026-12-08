@@ -16,6 +16,7 @@ def clean_telegram_text(text: str) -> str:
   cleaned = re.sub(r"(?<!\*)\*(?!\*)", "", cleaned)
   return cleaned.strip()
 
+
 async def _send_telegram_message(
     client: httpx.AsyncClient,
     bot_token: str,
@@ -38,12 +39,14 @@ async def _send_telegram_message(
         raise RuntimeError("Telegram sendMessage request was not accepted.")
     return result
 
+
 def _is_admin_chat(chat_id: int) -> bool:
     # Takes a Telegram chat_id (int) and returns True if it belongs to the admin chat, or False otherwise.
     return (
         settings.admin_telegram_chat_id is not None
         and chat_id == settings.admin_telegram_chat_id
     )
+
 
 def _is_authorized_admin_message(message: dict) -> bool:
     # Fail closed if no admin ID is configured.
@@ -56,6 +59,7 @@ def _is_authorized_admin_message(message: dict) -> bool:
     # Require both chat and sender to match so another user cannot spoof admin context.
     return chat_id == admin_id and sender_id == admin_id
 
+
 def _store_admin_message_mapping(admin_message_id: int, client_chat_id: int) -> None:
     # Keep the first recorded mapping if this admin message ID is already stored.
     if admin_message_id in admin_message_clients:
@@ -67,6 +71,7 @@ def _store_admin_message_mapping(admin_message_id: int, client_chat_id: int) -> 
     if len(admin_message_order) > ADMIN_FORWARD_CACHE_SIZE:
         expired_message_id = admin_message_order.popleft()
         admin_message_clients.pop(expired_message_id, None)
+
 
 async def _forward_client_message(
     client: httpx.AsyncClient,
@@ -110,6 +115,7 @@ async def _forward_client_message(
     else:
         logger.warning("Telegram forward response had no admin message_id.")
 
+
 async def _handle_admin_message(
     client: httpx.AsyncClient,
     bot_token: str,
@@ -149,6 +155,7 @@ async def _handle_admin_message(
         settings.admin_telegram_chat_id,
         confirmation,
     )
+
 
 async def _send_location_if_configured(
     client: httpx.AsyncClient,

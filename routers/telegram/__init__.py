@@ -17,8 +17,6 @@ from . import sender as sender_module
 from . import state as state_module
 from . import tools as tools_module
 from .gemini_agent import (
-    GEMINI_MODEL,
-    GEMINI_FALLBACK_MODEL,
     _build_system_instruction,
     _create_chat_session,
     _final_reply_text,
@@ -26,6 +24,7 @@ from .gemini_agent import (
     _send_gemini_message,
     _should_fallback_gemini_model,
 )
+
 from .router import (
     _enqueue_message,
     _mark_update_processed,
@@ -39,6 +38,8 @@ from .sender import (
     _store_admin_message_mapping,
 )
 from .state import (
+    GEMINI_MODEL,
+    GEMINI_FALLBACK_MODEL,
     ADMIN_FORWARD_CACHE_SIZE,
     CHAT_HISTORY_LIMIT,
     CHAT_SESSION_GAP,

@@ -4,32 +4,32 @@ from datetime import datetime
 
 import httpx
 from fastapi import APIRouter, Request
+from google.genai.errors import APIError
+
 import crud
-import models
 from config import settings
 from database import AsyncSessionLocal, DbSession
-from google.genai.errors import APIError
-from .state import (
-    UPDATE_ID_CACHE_SIZE, CHAT_HISTORY_LIMIT, CHAT_SESSION_GAP,
-    MESSAGE_DEBOUNCE_SECONDS,
-    active_chats, active_chat_dates, active_chat_last_activity,
-    processed_update_ids, processed_update_order, pending_messages,
-    debounce_tasks, debounce_locks, turn_locks, _get_welcome_message,
-    _message_language, _localized_error_message,
+from .gemini_agent import (
+    _create_chat_session, _chat_history_contents,
+    _build_system_instruction, _send_gemini_message,
+    _should_fallback_gemini_model, _handle_function_calls, _final_reply_text,
 )
 from .sender import (
     _send_telegram_message, _is_admin_chat, _is_authorized_admin_message,
     _forward_client_message, _handle_admin_message,
     _send_location_if_configured,
 )
+from .state import (
+    UPDATE_ID_CACHE_SIZE, CHAT_HISTORY_LIMIT, CHAT_SESSION_GAP,
+    MESSAGE_DEBOUNCE_SECONDS,
+    active_chats, active_chat_dates, active_chat_last_activity,
+    processed_update_ids, processed_update_order, pending_messages,
+    debounce_tasks, debounce_locks, turn_locks, _get_welcome_message,
+    _message_language, _localized_error_message, GEMINI_MODEL, GEMINI_FALLBACK_MODEL,
+)
 from .tools import (
     ROME,
     _is_location_request, _localized_location_message,
-)
-from .gemini_agent import (
-    GEMINI_MODEL, GEMINI_FALLBACK_MODEL, _create_chat_session, _chat_history_contents,
-    _build_system_instruction, _send_gemini_message,
-    _should_fallback_gemini_model, _handle_function_calls, _final_reply_text,
 )
 
 router = APIRouter()
@@ -48,6 +48,7 @@ def _mark_update_processed(update_id: int) -> bool:
         processed_update_ids.discard(expired_update_id)
     # True means this update is new and should be processed.
     return True
+
 
 async def _process_client_turn(
     chat_id: int,
@@ -155,6 +156,7 @@ async def _process_client_turn(
     except httpx.HTTPError:
         logger.exception("Failed to deliver Telegram reply")
 
+
 async def _flush_message_batch(chat_id: int, telegram_user_id: str) -> None:
     """Wait for the debounce window, collect buffered messages, and run one client turn."""
     try:
@@ -187,6 +189,7 @@ async def _flush_message_batch(chat_id: int, telegram_user_id: str) -> None:
     except Exception:
         logger.exception("Failed to flush Telegram message batch")
 
+
 async def _enqueue_message(chat_id: int, telegram_user_id: str, text: str) -> None:
     """Append a message to the chat's debounce buffer and reset its flush timer."""
     # Use a per-chat lock so buffer mutations and timer replacements stay atomic.
@@ -203,6 +206,7 @@ async def _enqueue_message(chat_id: int, telegram_user_id: str, text: str) -> No
             _flush_message_batch(chat_id, telegram_user_id)
         )
 
+@router.post("/webhook")
 async def telegram_webhook(request: Request, db: DbSession):
     """
         Receives incoming updates from Telegram via webhook,

@@ -1,25 +1,23 @@
 import asyncio
 import logging
-import re
 from datetime import datetime
 
-import crud
+from google import genai
+from google.genai import types
+from google.genai.errors import APIError, ClientError, ServerError
+
 import models
-import schemas
 from config import settings
 from database import DbSession
-from google import genai
-from google.genai.errors import APIError, ClientError, ServerError
-from google.genai import types
 from .state import (
-    GEMINI_MODEL, GEMINI_FALLBACK_MODEL, GEMINI_MAX_ATTEMPTS,
+    GEMINI_MAX_ATTEMPTS,
     GEMINI_RETRY_BASE_SECONDS, MAX_FUNCTION_CALL_ROUNDS,
     UNVERIFIED_BOOKING_CONFIRMATION, CHECK_AVAILABILITY_TOOL,
     BOOK_APPOINTMENT_TOOL, FIND_UPCOMING_APPOINTMENTS_TOOL,
     RESCHEDULE_BOOKING_TOOL, CANCEL_BOOKING_TOOL, _first_name,
 )
 from .tools import (
-    ROME, TELEGRAM_TOOLS, _as_rome_time, _google_maps_url, _slot_key, resolve_start_time,
+    TELEGRAM_TOOLS, _as_rome_time, _google_maps_url, _slot_key, resolve_start_time,
     check_nail_appointment_availability, find_upcoming_appointments,
     cancel_booking, reschedule_booking, book_nail_appointment,
 )
@@ -49,6 +47,7 @@ def _is_transient_gemini_error(error: APIError) -> bool:
         for marker in transient_markers
     )
 
+
 async def _send_gemini_message(chat_session, message):
     """Send a message to Gemini with retries and exponential backoff on transient errors."""
     for attempt in range(GEMINI_MAX_ATTEMPTS):
@@ -68,6 +67,7 @@ async def _send_gemini_message(chat_session, message):
     # Defensive fallback: the loop always returns or raises before reaching here.
     raise RuntimeError("Gemini retry loop ended unexpectedly.")
 
+
 def _create_chat_session(
     model_name: str, # chooses which Gemini model handles the chat
     history: list[types.Content], # chat starts with existing context rather than a blank slate
@@ -86,12 +86,14 @@ def _create_chat_session(
         ),
     )
 
+
 def _should_fallback_gemini_model(error: APIError) -> bool:
     return (
         isinstance(error, ServerError) and error.code == 503
     ) or (
         isinstance(error, ClientError) and error.code == 429
     )
+
 
 async def _handle_function_calls(
     response: types.GenerateContentResponse,
@@ -214,6 +216,7 @@ async def _handle_function_calls(
 
     return response, booking_result, booking_succeeded
 
+
 def _final_reply_text(
     response: types.GenerateContentResponse,
     booking_result: str | None,
@@ -238,6 +241,7 @@ def _final_reply_text(
         )
     return reply_text
 
+
 def _chat_history_contents(messages: list[models.ChatMessage]) -> list[types.Content]:
     # Convert persisted ChatMessage rows into GenAI Content turns so Gemini
     # retains prior conversation context without touching the database directly.
@@ -253,6 +257,7 @@ def _chat_history_contents(messages: list[models.ChatMessage]) -> list[types.Con
         # replayed as user/model chat turns.
         if message.role in {"user", "model"}
     ]
+
 
 def _build_system_instruction(
     current_local_time: datetime,
