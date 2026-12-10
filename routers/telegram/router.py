@@ -17,7 +17,7 @@ from .gemini_agent import (
 from .sender import (
     _send_telegram_message, _is_admin_chat, _is_authorized_admin_message,
     _forward_client_message, _handle_admin_message,
-    _send_location_if_configured,
+    _send_location_if_configured, _forward_bot_reply, _notify_admin_booking_event,
 )
 from .state import (
     UPDATE_ID_CACHE_SIZE, CHAT_HISTORY_LIMIT, CHAT_SESSION_GAP,
@@ -25,7 +25,7 @@ from .state import (
     active_chats, active_chat_dates, active_chat_last_activity,
     processed_update_ids, processed_update_order, pending_messages,
     debounce_tasks, debounce_locks, turn_locks, _get_welcome_message,
-    _message_language, _localized_error_message, GEMINI_MODEL, GEMINI_FALLBACK_MODEL,
+    _message_language, _localized_error_message, GEMINI_MODEL, GEMINI_FALLBACK_MODEL, _first_name,
 )
 from .tools import (
     ROME,
@@ -137,12 +137,43 @@ async def _process_client_turn(
                 booking_result=booking_result,
                 booking_succeeded=booking_succeeded,
             )
-            await crud.save_chat_message(
-                db=db,
-                telegram_user_id=telegram_user_id,
-                role="model",
-                content=reply_text,
-            )
+            # Resolve a readable client label from the loaded profile if available
+            client_label = (
+                    _first_name(getattr(profile, "first_name", None))
+                    or _first_name(getattr(profile, "username", None))
+                    or "Client"
+            ) if "profile" in locals() and profile is not None else "Client"
+
+            # Deliver the final text response to Telegram via an async HTTP client
+            try:
+                async with httpx.AsyncClient() as client:
+                    await _send_telegram_message(client, bot_token, chat_id, reply_text)
+
+                    await _forward_bot_reply(
+                        client=client,
+                        bot_token=bot_token,
+                        client_chat_id=chat_id,
+                        client_name=client_label,
+                        reply_text=reply_text,
+                    )
+
+                    if booking_succeeded and booking_result:
+                        await _notify_admin_booking_event(
+                            client=client,
+                            bot_token=bot_token,
+                            client_chat_id=chat_id,
+                            client_name=client_label,
+                            booking_result=booking_result,
+                        )
+            except httpx.HTTPError:
+                logger.exception("Failed to deliver Telegram reply or admin notification")
+
+                await crud.save_chat_message(
+                    db=db,
+                    telegram_user_id=telegram_user_id,
+                    role="model",
+                    content=reply_text,
+                )
             active_chat_last_activity[chat_id] = datetime.now(ROME)
     except Exception:
         # Log unexpected failures and fall back to a localized user-facing message

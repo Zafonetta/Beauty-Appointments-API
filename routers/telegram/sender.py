@@ -73,6 +73,7 @@ def _store_admin_message_mapping(admin_message_id: int, client_chat_id: int) -> 
         admin_message_clients.pop(expired_message_id, None)
 
 
+# forwards what the client writes to admin chat
 async def _forward_client_message(
     client: httpx.AsyncClient,
     bot_token: str,
@@ -114,6 +115,45 @@ async def _forward_client_message(
         _store_admin_message_mapping(admin_message_id, message["chat"]["id"])
     else:
         logger.warning("Telegram forward response had no admin message_id.")
+
+
+# Sends the bot's reply to admin chat right after it's sent to the client
+async def _forward_bot_reply(
+    client: httpx.AsyncClient,
+    bot_token: str,
+    client_chat_id: int,
+    client_name: str,
+    reply_text: str,
+) -> None:
+    admin_chat_id = settings.admin_telegram_chat_id
+    if not settings.forward_client_messages_to_admin or admin_chat_id is None:
+        return
+
+    summary = (
+        f"Bot reply to {client_name} (chat_id: {client_chat_id}):\n\n"
+        f"{reply_text}"
+    )
+    await _send_telegram_message(client, bot_token, admin_chat_id, summary)
+
+
+# Sends a clear summary to admin chat right after a booking or time change
+async def _notify_admin_booking_event(
+    client: httpx.AsyncClient,
+    bot_token: str,
+    client_chat_id: int,
+    client_name: str,
+    booking_result: str,
+) -> None:
+    admin_chat_id = settings.admin_telegram_chat_id
+    if not settings.forward_client_messages_to_admin or admin_chat_id is None:
+        return
+
+    alert = (
+        f"Booking update — {client_name} (chat_id: {client_chat_id})\n"
+        f"{booking_result}"
+    )
+    await _send_telegram_message(client, bot_token, admin_chat_id, alert)
+
 
 
 async def _handle_admin_message(

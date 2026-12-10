@@ -564,6 +564,8 @@ async def test_location_request_sends_localized_address_and_pin(
     monkeypatch.setattr(telegram.settings, "salon_latitude", 41.9)
     monkeypatch.setattr(telegram.settings, "salon_longitude", 12.5)
     monkeypatch.setattr(telegram.settings, "google_maps_url", None)
+    monkeypatch.setattr(telegram.settings, "forward_client_messages_to_admin", False)
+    monkeypatch.setattr(telegram.settings, "admin_telegram_chat_id", None)
 
     await telegram.telegram_webhook(
         _FakeRequest(
@@ -1719,3 +1721,123 @@ async def test_start_command_sends_localized_welcome_without_enqueue(
     sent_text = sent_kwargs.get("text") if "text" in sent_kwargs else sent_args[3]
     assert sent_text == telegram.WELCOME_MESSAGES[expected_lang]
     mock_enqueue.assert_not_awaited()
+
+
+# testing bot_reply(single clean summary)
+@pytest.mark.asyncio
+async def test_forward_bot_reply_sends_when_enabled_and_skips_when_disabled(monkeypatch):
+    sender = getattr(telegram, "sender_module", telegram)
+    _FakeTelegramClient.instances.clear()
+    monkeypatch.setattr(sender.httpx, "AsyncClient", _FakeTelegramClient)
+    monkeypatch.setattr(sender.settings, "forward_client_messages_to_admin", True)
+    monkeypatch.setattr(sender.settings, "admin_telegram_chat_id", 999000111)
+
+    async with _FakeTelegramClient() as client:
+        await sender._forward_bot_reply(
+            client=client,
+            bot_token="test-token",
+            client_chat_id=123,
+            client_name="Xavier",
+            reply_text="Certamente, abbiamo disponibilità oggi alle 15:00.",
+        )
+
+    requests = _FakeTelegramClient.instances[0].requests
+    assert len(requests) == 1
+    url, payload = requests[0]
+    assert url.endswith("/bottest-token/sendMessage")
+    assert payload["chat_id"] == 999000111
+    assert "123" in payload["text"]
+    assert "Xavier" in payload["text"]
+    assert "Certamente, abbiamo disponibilità oggi alle 15:00." in payload["text"]
+
+    # Ensure disabled forwarding sends nothing
+    _FakeTelegramClient.instances.clear()
+    monkeypatch.setattr(sender.settings, "forward_client_messages_to_admin", False)
+    async with _FakeTelegramClient() as client:
+        await sender._forward_bot_reply(
+            client=client,
+            bot_token="test-token",
+            client_chat_id=123,
+            client_name="Xavier",
+            reply_text="Should not forward",
+        )
+    assert len(_FakeTelegramClient.instances[0].requests) == 0
+
+
+# alerts to admin
+@pytest.mark.asyncio
+async def test_notify_admin_booking_event_formats_alert(monkeypatch):
+    sender = getattr(telegram, "sender_module", telegram)
+    _FakeTelegramClient.instances.clear()
+    monkeypatch.setattr(sender.httpx, "AsyncClient", _FakeTelegramClient)
+    monkeypatch.setattr(sender.settings, "forward_client_messages_to_admin", True)
+    monkeypatch.setattr(sender.settings, "admin_telegram_chat_id", 999000111)
+
+    async with _FakeTelegramClient() as client:
+        await sender._notify_admin_booking_event(
+            client=client,
+            bot_token="test-token",
+            client_chat_id=123,
+            client_name="Xavier",
+            booking_result="Success! Appointment successfully booked for Xavier at 2026-12-12 15:00 (Europe/Rome).",
+        )
+
+    requests = _FakeTelegramClient.instances[0].requests
+    assert len(requests) == 1
+    url, payload = requests[0]
+    assert url.endswith("/bottest-token/sendMessage")
+    assert payload["chat_id"] == 999000111
+    assert "123" in payload["text"]
+    assert "Xavier" in payload["text"]
+    assert "2026-12-12 15:00" in payload["text"]
+
+
+@pytest.mark.asyncio
+async def test_process_client_turn_mirrors_reply_and_sends_booking_alert(monkeypatch):
+    webhook_mod = getattr(telegram, "webhook_module", telegram)
+    _FakeTelegramClient.instances.clear()
+    _mock_telegram_turn_database(monkeypatch)
+
+    monkeypatch.setattr(webhook_mod, "httpx", httpx)
+    monkeypatch.setattr(webhook_mod.httpx, "AsyncClient", _FakeTelegramClient)
+    monkeypatch.setattr(telegram.settings, "telegram_bot_token", SecretStr("test-token"))
+    monkeypatch.setattr(telegram.settings, "forward_client_messages_to_admin", True)
+    monkeypatch.setattr(telegram.settings, "admin_telegram_chat_id", 999000111)
+
+    class _DummyResponse:
+        text = "Prenotazione confermata per domani alle 10:00."
+        function_calls = []
+
+    class _DummyChatSession:
+        pass
+
+    monkeypatch.setattr(webhook_mod, "_create_chat_session", lambda **kwargs: _DummyChatSession())
+
+    async def _fake_send_gemini_message(chat_session, message):
+        return _DummyResponse()
+
+    async def _fake_handle_function_calls(**kwargs):
+        return (
+            _DummyResponse(),
+            "Success! Appointment successfully booked for client at 2026-12-11 10:00 (Europe/Rome).",
+            True,
+        )
+
+    monkeypatch.setattr(webhook_mod, "_send_gemini_message", _fake_send_gemini_message)
+    monkeypatch.setattr(webhook_mod, "_handle_function_calls", _fake_handle_function_calls)
+
+    await webhook_mod._process_client_turn(
+        chat_id=123,
+        telegram_user_id="123",
+        user_text="Vorrei prenotare domani alle 10:00",
+    )
+
+    requests = _FakeTelegramClient.instances[0].requests
+    # 1. Reply to client (chat_id=123)
+    # 2. Mirrored bot reply to admin (chat_id=999000111)
+    # 3. Booking event alert to admin (chat_id=999000111)
+    assert len(requests) == 3
+
+    client_chat_ids = [payload["chat_id"] for _, payload in requests]
+    assert client_chat_ids == [123, 999000111, 999000111]
+    assert any("2026-12-11 10:00" in payload["text"] for _, payload in requests[1:])

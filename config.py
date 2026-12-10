@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_fallback_model: str = "gemini-3.8-flash"
 
+
 # Mail Settings
 mail_server: str = "localhost"  # To send an email, our Python backend must log into a mail server (mail provider)
 mail_port: int = 587  # The secure connection port standard for modern, encrypted web mail
