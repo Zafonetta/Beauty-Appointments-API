@@ -1,8 +1,9 @@
 """Telegram webhook and booking-agent package."""
 
+# exposing gray imports as part of the package's public/test surface
+# external callers and monkeypatch tests can access them cleanly without breaking
 import asyncio
 from datetime import timedelta
-
 import crud
 import httpx
 import models
@@ -93,4 +94,5 @@ _send_location_if_configured = sender_module._send_location_if_configured
 _is_admin_chat = sender_module._is_admin_chat
 _is_authorized_admin_message = sender_module._is_authorized_admin_message
 
+# specifies the main router exported on wildcard imports
 __all__ = ["router"]

@@ -151,16 +151,20 @@ async def get_recent_chat_messages(
     telegram_user_id: str,
     now: datetime,
     limit: int = 12,
-    session_gap: timedelta = timedelta(hours=12),
+    session_gap: timedelta = timedelta(hours=12), # defines the inactivity window between conversations
 ) -> list[models.ChatMessage]:
+    """Fetch up to `limit` recent messages for a user if their latest activity is within `session_gap`."""
+    # Find the most recent message timestamp for this user to check if an active session exists.
     latest_message_at = await db.scalar(
         select(func.max(models.ChatMessage.created_at)).where(
             models.ChatMessage.telegram_user_id == telegram_user_id
         )
     )
+    # Start fresh with an empty history if there are no prior messages or the gap is too long.
     if latest_message_at is None or latest_message_at < now - session_gap:
         return []
 
+    # Query the newest `limit` messages within the active session window.
     result = await db.execute(
         select(models.ChatMessage)
         .where(
@@ -170,6 +174,7 @@ async def get_recent_chat_messages(
         .order_by(models.ChatMessage.created_at.desc())
         .limit(limit)
     )
+    # Reverse from newest-first back to chronological (oldest-to-newest) order for chat context.
     return list(reversed(result.scalars().all()))
 
 

@@ -1,8 +1,9 @@
-import asyncio
+# incoming Telegram webhook/updates, turn orchestration, and admin reply/notification triggers
+import asyncio # lets you run non-blocking background tasks
 import logging
-from datetime import datetime
+from datetime import datetime # gives date and time objects
 
-import httpx
+import httpx # an async HTTP client
 from fastapi import APIRouter, Request
 from google.genai.errors import APIError
 
@@ -14,6 +15,7 @@ from .gemini_agent import (
     _build_system_instruction, _send_gemini_message,
     _should_fallback_gemini_model, _handle_function_calls, _final_reply_text,
 )
+# relative import inside the current package
 from .sender import (
     _send_telegram_message, _is_admin_chat, _is_authorized_admin_message,
     _forward_client_message, _handle_admin_message,
@@ -32,9 +34,16 @@ from .tools import (
     _is_location_request, _localized_location_message,
 )
 
+# creates a mini-router for Telegram endpoints that gets attached to our main FastAPI app
 router = APIRouter()
+# system for recording runtime events, warnings, and errors
+# integrates cleanly with Cloud Run logs
 logger = logging.getLogger(__name__)
 
+
+# deduplication and bounded-memory cache helper for Telegram webhook/polling updates
+# update_id is a unique, monotonically increasing integer assigned by Telegram to each incoming Update object (event)
+# sent to bot—such as a new message, edited message, or callback query
 def _mark_update_processed(update_id: int) -> bool:
     # Skip duplicate Telegram updates that are already in the recent cache.
     if update_id in processed_update_ids:
@@ -138,6 +147,7 @@ async def _process_client_turn(
                 booking_succeeded=booking_succeeded,
             )
             # Resolve a readable client label from the loaded profile if available
+            # reads an attribute from an object by name
             client_label = (
                     _first_name(getattr(profile, "first_name", None))
                     or _first_name(getattr(profile, "username", None))
@@ -149,6 +159,7 @@ async def _process_client_turn(
                 async with httpx.AsyncClient() as client:
                     await _send_telegram_message(client, bot_token, chat_id, reply_text)
 
+                    # single clean summary
                     await _forward_bot_reply(
                         client=client,
                         bot_token=bot_token,
@@ -168,13 +179,13 @@ async def _process_client_turn(
             except httpx.HTTPError:
                 logger.exception("Failed to deliver Telegram reply or admin notification")
 
-                await crud.save_chat_message(
-                    db=db,
-                    telegram_user_id=telegram_user_id,
-                    role="model",
-                    content=reply_text,
-                )
-            active_chat_last_activity[chat_id] = datetime.now(ROME)
+        await crud.save_chat_message(
+                db=db,
+                telegram_user_id=telegram_user_id,
+                role="model",
+                content=reply_text,
+            )
+        active_chat_last_activity[chat_id] = datetime.now(ROME)
     except Exception:
         # Log unexpected failures and fall back to a localized user-facing message
         logger.exception("Telegram conversation turn failed")
@@ -237,6 +248,7 @@ async def _enqueue_message(chat_id: int, telegram_user_id: str, text: str) -> No
             _flush_message_batch(chat_id, telegram_user_id)
         )
 
+
 @router.post("/webhook")
 async def telegram_webhook(request: Request, db: DbSession):
     """
@@ -298,6 +310,10 @@ async def telegram_webhook(request: Request, db: DbSession):
     if not user_text:
         return {"ok": True}
 
+    # Check for letters or digits to filter out standalone emojis
+    if not any(ch.isalnum() for ch in user_text):
+        return {"ok": True}
+
     # welcome text when new user /start the bot
     if user_text == "/start" or user_text.startswith("/start "):
         from_user = message.get("from") or {}
@@ -331,8 +347,8 @@ async def telegram_webhook(request: Request, db: DbSession):
             logger.exception("Failed to answer Telegram location request")
         return {"ok": True}
 
-    # Background turns own their database session; never retain the request-
-    # scoped FastAPI dependency after acknowledging the webhook.
+    # Background turns own their database session;
+    # never retain the request-scoped FastAPI dependency after acknowledging the webhook.
     await _enqueue_message(
         chat_id=chat_id,
         telegram_user_id=str(sender_id or chat_id),

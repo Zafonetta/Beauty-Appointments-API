@@ -10,10 +10,12 @@ from .state import (
 logger = logging.getLogger(__name__)
 
 def clean_telegram_text(text: str) -> str:
-  # Remove Markdown bold markers (**) that show as literal asterisks in plain text[cite: 5, 7]
+  # Remove Markdown bold markers (**) that show as literal asterisks in plain text
   cleaned = text.replace("**", "")
-  # Optional: remove standalone single '*' used for italics
+  # Remove standalone single '*' used for italics
   cleaned = re.sub(r"(?<!\*)\*(?!\*)", "", cleaned)
+  # Convert [Google Maps](https://...) -> Google Maps: https://...
+  cleaned = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1: \2", cleaned)
   return cleaned.strip()
 
 
@@ -64,8 +66,9 @@ def _store_admin_message_mapping(admin_message_id: int, client_chat_id: int) -> 
     # Keep the first recorded mapping if this admin message ID is already stored.
     if admin_message_id in admin_message_clients:
         return
-    # Map the admin chat message ID to the originating client's chat ID in O(1).
+    # Saves the lookup from the admin-chat message ID to the client's chat ID in O(1).
     admin_message_clients[admin_message_id] = client_chat_id
+    # Records arrival order in a deque so we know which mapping is oldest
     admin_message_order.append(admin_message_id)
     # Evict the oldest entry (FIFO) to cap memory at ADMIN_FORWARD_CACHE_SIZE.
     if len(admin_message_order) > ADMIN_FORWARD_CACHE_SIZE:
@@ -97,9 +100,8 @@ async def _forward_client_message(
     # Extract text or caption, with a fallback label for uncaptioned media.
     message_text = message.get("text") or message.get("caption") or "[non-text message]"
     summary = (
-        "Forwarded client message\n"
+        "Message from client\n"
         f"Name: {sender_name}{username_line}\n"
-        f"Client chat_id: {message['chat']['id']}\n\n"
         f"{message_text}"
     )
 
@@ -130,7 +132,7 @@ async def _forward_bot_reply(
         return
 
     summary = (
-        f"Bot reply to {client_name} (chat_id: {client_chat_id}):\n\n"
+        f"Bot reply to {client_name}:\n\n"
         f"{reply_text}"
     )
     await _send_telegram_message(client, bot_token, admin_chat_id, summary)
@@ -149,11 +151,10 @@ async def _notify_admin_booking_event(
         return
 
     alert = (
-        f"Booking update — {client_name} (chat_id: {client_chat_id})\n"
+        f"Booking update — {client_name} \n"
         f"{booking_result}"
     )
     await _send_telegram_message(client, bot_token, admin_chat_id, alert)
-
 
 
 async def _handle_admin_message(

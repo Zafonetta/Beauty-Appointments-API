@@ -115,9 +115,9 @@ def _is_location_request(text: str) -> bool:
 def _localized_location_message(language: str) -> str:
     maps_url = _google_maps_url()
     if language == "it":
-        return f"Studio privato {settings.salon_name}: {settings.salon_address}.\nMappa: {maps_url}"
+        return f"Studio privato {settings.salon_name} (ricevo su appuntamento a domicilio): {settings.salon_address}.\nMappa: {maps_url}"
     if language == "ru":
-        return f"Частная домашняя студия {settings.salon_name}, адрес: {settings.salon_address}.\nКарта: {maps_url}"
+        return f"Частная домашняя студия {settings.salon_name} (принимаю на дому по записи), адрес: {settings.salon_address}.\nКарта: {maps_url}"
     return f"{settings.salon_name} private home studio is at {settings.salon_address}.\nMap: {maps_url}"
 
 
