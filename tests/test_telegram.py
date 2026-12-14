@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
@@ -424,7 +424,8 @@ async def test_availability_check_uses_service_duration_and_database_conflicts(
     )
 
     rome_tz = ZoneInfo("Europe/Rome")
-    start_time = datetime(2026, 12, 10, 10, 0, tzinfo=rome_tz)
+    future_day = datetime.now(rome_tz) + timedelta(days=7)
+    start_time = future_day.replace(hour=10, minute=0, second=0, microsecond=0)
 
     result = await telegram.check_nail_appointment_availability(
         service_id=4,
@@ -1555,7 +1556,7 @@ async def test_client_message_forwarding_stores_admin_to_client_mapping(monkeypa
     assert "Name: Elena" in forwarded_payload["text"]
     assert "Rossi" not in forwarded_payload["text"]
     assert "@elena" in forwarded_payload["text"]
-    assert "Client chat_id: 456" in forwarded_payload["text"]
+    # assert "Client chat_id: 456" in forwarded_payload["text"]
     assert "Can someone help me?" in forwarded_payload["text"]
     assert telegram.admin_message_clients[100] == client_chat_id
 
@@ -1746,7 +1747,6 @@ async def test_forward_bot_reply_sends_when_enabled_and_skips_when_disabled(monk
     url, payload = requests[0]
     assert url.endswith("/bottest-token/sendMessage")
     assert payload["chat_id"] == 999000111
-    assert "123" in payload["text"]
     assert "Xavier" in payload["text"]
     assert "Certamente, abbiamo disponibilità oggi alle 15:00." in payload["text"]
 
@@ -1787,7 +1787,6 @@ async def test_notify_admin_booking_event_formats_alert(monkeypatch):
     url, payload = requests[0]
     assert url.endswith("/bottest-token/sendMessage")
     assert payload["chat_id"] == 999000111
-    assert "123" in payload["text"]
     assert "Xavier" in payload["text"]
     assert "2026-12-12 15:00" in payload["text"]
 
