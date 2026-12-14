@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from sqlalchemy import delete as sql_delete  # alias
 from sqlalchemy import func, select, and_, or_
@@ -531,16 +531,26 @@ async def get_or_create_guest_user(
     return new_user
 
 
+def _normalize_to_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=ROME).astimezone(timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+
 async def create_appointment(
         db:AsyncSession,
         appointment: schemas.AppointmentCreate,
         end_time:datetime,
         user_id: int,) -> models.Appointment:
+
+    start_utc = _normalize_to_utc(appointment.start_time)
+    end_utc = _normalize_to_utc(end_time)
     # Pass only the database columns for the appointment
     new_appointment = models.Appointment(
         service_id=appointment.service_id,
-        start_time=appointment.start_time,
-        end_time=end_time,
+        start_time=start_utc,
+        end_time=end_utc,
         user_id=user_id,
         guest_token=str(uuid.uuid4()),  # Automatically generates a unique token
     )

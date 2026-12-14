@@ -257,6 +257,9 @@ async def telegram_webhook(request: Request, db: DbSession):
     """
     data = await request.json()
     update_id = data.get("update_id")
+
+    # for debug
+    logger.info("Telegram webhook received update_id=%s", update_id)
     if isinstance(update_id, int) and not _mark_update_processed(update_id):
         return {"ok": True, "duplicate": True}
 
