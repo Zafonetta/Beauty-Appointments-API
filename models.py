@@ -1,7 +1,7 @@
 # SQLAlchemy tables
 import datetime
 
-from sqlalchemy import ForeignKey, String, DateTime, Text
+from sqlalchemy import ForeignKey, String, DateTime, Text, BigInteger, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from database import Base
 
@@ -144,3 +144,15 @@ class ChatMessage(Base):
         ForeignKey("users.id"), nullable=True
     )
     client: Mapped["User"] = relationship("User", back_populates="chat_messages")
+
+
+# rejects duplicate update_id values
+class ProcessedTelegramUpdate(Base):
+    __tablename__ = "processed_telegram_updates"
+
+    update_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )

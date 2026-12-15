@@ -630,8 +630,31 @@ async def test_duplicate_update_id_is_ignored(monkeypatch):
         }
     )
 
-    await telegram.telegram_webhook(request, db=object())
-    duplicate_result = await telegram.telegram_webhook(request, db=object())
+    class _FakeScalarResult:
+        def __init__(self, value):
+            self._value = value
+
+        def scalar_one_or_none(self):
+            return self._value
+
+    class _FakeAsyncSession:
+        def __init__(self):
+            self.seen_ids: set[int] = set()
+
+        async def execute(self, stmt):
+            update_id = stmt.compile().params.get("update_id")
+            if update_id in self.seen_ids:
+                return _FakeScalarResult(None)
+            self.seen_ids.add(update_id)
+            return _FakeScalarResult(update_id)
+
+        async def commit(self):
+            pass
+
+    fake_db = _FakeAsyncSession()
+
+    await telegram.telegram_webhook(request, db=fake_db)
+    duplicate_result = await telegram.telegram_webhook(request, db=fake_db)
 
     assert duplicate_result == {"ok": True, "duplicate": True}
     assert len(_FakeTelegramClient.instances[0].requests) == 1

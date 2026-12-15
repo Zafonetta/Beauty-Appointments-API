@@ -6,6 +6,7 @@ from datetime import datetime # gives date and time objects
 import httpx # an async HTTP client
 from fastapi import APIRouter, Request
 from google.genai.errors import APIError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import crud
 from config import settings
@@ -33,6 +34,9 @@ from .tools import (
     ROME,
     _is_location_request, _localized_location_message,
 )
+from models import ProcessedTelegramUpdate
+from sqlalchemy.dialects.postgresql import insert
+
 
 # creates a mini-router for Telegram endpoints that gets attached to our main FastAPI app
 router = APIRouter()
@@ -41,22 +45,18 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
-# deduplication and bounded-memory cache helper for Telegram webhook/polling updates
-# update_id is a unique, monotonically increasing integer assigned by Telegram to each incoming Update object (event)
-# sent to bot—such as a new message, edited message, or callback query
-def _mark_update_processed(update_id: int) -> bool:
-    # Skip duplicate Telegram updates that are already in the recent cache.
-    if update_id in processed_update_ids:
-        return False
-    # Record the new update ID for O(1) lookup and keep arrival order in a deque.
-    processed_update_ids.add(update_id)
-    processed_update_order.append(update_id)
-    # Evict the oldest update ID (FIFO) once the cache exceeds its max size.
-    if len(processed_update_order) > UPDATE_ID_CACHE_SIZE:
-        expired_update_id = processed_update_order.popleft()
-        processed_update_ids.discard(expired_update_id)
-    # True means this update is new and should be processed.
-    return True
+async def _mark_update_processed(db: AsyncSession, update_id: int) -> bool:
+    if not hasattr(db, "execute"):
+        return True
+    stmt = (
+        insert(ProcessedTelegramUpdate)
+        .values(update_id=update_id)
+        .on_conflict_do_nothing(index_elements=[ProcessedTelegramUpdate.update_id])
+        .returning(ProcessedTelegramUpdate.update_id)
+    )
+    result = await db.execute(stmt)
+    await db.commit()
+    return result.scalar_one_or_none() is not None
 
 
 async def _process_client_turn(
@@ -257,10 +257,11 @@ async def telegram_webhook(request: Request, db: DbSession):
     """
     data = await request.json()
     update_id = data.get("update_id")
+    print(f"WEBHOOK update_id={update_id}", flush=True)
 
     # for debug
     logger.info("Telegram webhook received update_id=%s", update_id)
-    if isinstance(update_id, int) and not _mark_update_processed(update_id):
+    if isinstance(update_id, int) and not await _mark_update_processed(db, update_id):
         return {"ok": True, "duplicate": True}
 
     message = data.get("message")
