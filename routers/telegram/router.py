@@ -179,24 +179,24 @@ async def _process_client_turn(
             except httpx.HTTPError:
                 logger.exception("Failed to deliver Telegram reply or admin notification")
 
-        await crud.save_chat_message(
-                db=db,
-                telegram_user_id=telegram_user_id,
-                role="model",
-                content=reply_text,
-            )
-        active_chat_last_activity[chat_id] = datetime.now(ROME)
+            await crud.save_chat_message(
+                    db=db,
+                    telegram_user_id=telegram_user_id,
+                    role="model",
+                    content=reply_text,
+                )
+            active_chat_last_activity[chat_id] = datetime.now(ROME)
     except Exception:
         # Log unexpected failures and fall back to a localized user-facing message
         logger.exception("Telegram conversation turn failed")
         reply_text = _localized_error_message(language)
 
     # Deliver the final text response to Telegram via an async HTTP client
-    try:
-        async with httpx.AsyncClient() as client:
-            await _send_telegram_message(client, bot_token, chat_id, reply_text)
-    except httpx.HTTPError:
-        logger.exception("Failed to deliver Telegram reply")
+        try:
+            async with httpx.AsyncClient() as client:
+                await _send_telegram_message(client, bot_token, chat_id, reply_text)
+        except httpx.HTTPError:
+            logger.exception("Failed to deliver Telegram reply")
 
 
 async def _flush_message_batch(chat_id: int, telegram_user_id: str) -> None:
