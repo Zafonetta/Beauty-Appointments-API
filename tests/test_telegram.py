@@ -1543,7 +1543,7 @@ def test_system_instruction_uses_private_studio_and_first_name_only(monkeypatch)
     )
 
     assert "Monday through Sunday, 09:00–19:00 Europe/Rome" in prompt
-    assert "latest allowed appointment start time is 19:00" in prompt
+    assert "19:00 is the latest allowed appointment START time" in prompt
     assert "Known client first name: Elena." in prompt
     assert "Elena Rossi" not in prompt
     assert "salon" not in prompt.casefold()
