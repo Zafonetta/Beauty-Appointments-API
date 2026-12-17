@@ -519,7 +519,7 @@ async def check_appointment_conflict(
         start_time: datetime,
         end_time: datetime,
         buffer_min: int = settings.appointment_buffer_minutes,
-        # # Optional ID of an appointment being rescheduled so it doesn't conflict with itself.
+        # Optional ID of an appointment being rescheduled so it doesn't conflict with itself.
         exclude_appointment_id: int | None = None,
 ) -> bool:
     # Validate in Rome-local time, then compare/query the absolute UTC instants.
