@@ -664,7 +664,8 @@ async def test_update_appointment_success_admin(
     )
     assert response.status_code == status.HTTP_200_OK
     data = response.json()
-    assert data["start_time"] == new_start_time.isoformat().replace("+00:00", "Z")
+    assert data["start_time"] == new_start_time.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
 
 
 # Verify Admin B cannot update an appointment belonging to Admin A's studio
@@ -942,7 +943,7 @@ async def test_update_appointment_success_user(
     assert response.status_code == status.HTTP_200_OK
     data = response.json()
 
-    assert data["start_time"] == new_start_time.isoformat().replace("+00:00", "Z")
+    assert data["start_time"] == new_start_time.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 # Unit test: update appointment by user - success
@@ -1143,7 +1144,7 @@ async def test_update_appointment_success_guest(
         guest_client: AsyncClient,
         test_service: models.Service,
     ):
-    booking_time = _rome_booking_time(hour=13)
+    booking_time = _rome_booking_time(hour=18)
     response = await guest_client.post(
         "/api/appointments",
         json={
@@ -1154,10 +1155,11 @@ async def test_update_appointment_success_guest(
             "client_email": "test@example.com",
             }
         )
+    assert response.status_code == status.HTTP_201_CREATED, response.text
     guest_token = response.json()["guest_token"]
 
-    # Define a valid new datetime (e.g., +2 hours)
-    new_start_time = booking_time + timedelta(hours=2)
+    # Define a valid new datetime (e.g., +1 hours)
+    new_start_time = booking_time + timedelta(hours=1)
 
     response = await guest_client.patch(
         f"/api/appointments/guest/{guest_token}",
@@ -1167,7 +1169,7 @@ async def test_update_appointment_success_guest(
     assert response.status_code == status.HTTP_200_OK
     data = response.json()
 
-    assert data["start_time"] == new_start_time.isoformat().replace("+00:00", "Z")
+    assert data["start_time"] == new_start_time.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 # Updating guests' appointment with invalid token
