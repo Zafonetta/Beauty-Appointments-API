@@ -13,7 +13,7 @@ router = APIRouter()
 
 # POST Endpoint: create an appointment
 @router.post("", response_model=schemas.AppointmentResponse, status_code=status.HTTP_201_CREATED)
-async def create_appointment(
+async def  create_appointment(
     appointment: schemas.AppointmentCreate,
     db: DbSession,
 ):
@@ -32,7 +32,10 @@ async def create_appointment(
         )
 
     # Calculate end time based on service duration (in minutes)
-    end_time = appointment.start_time + timedelta(minutes=service.duration)
+    end_time = (
+        crud._normalize_to_utc(appointment.start_time)
+        + timedelta(minutes=service.duration)
+    )
 
     # Check for time slot overlap
     if await crud.check_appointment_conflict(

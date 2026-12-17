@@ -1,4 +1,4 @@
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -134,9 +134,9 @@ def _slot_key(
 
 
 def _as_rome_time(value: datetime) -> datetime:
-    """Interpret naive persisted values as Rome local and convert aware instants."""
+    """Convert persisted UTC instants to Rome, including SQLite's naive UTC values."""
     if value.tzinfo is None:
-        return value.replace(tzinfo=ROME)
+        value = value.replace(tzinfo=timezone.utc)
     return value.astimezone(ROME)
 
 
@@ -199,7 +199,9 @@ async def check_nail_appointment_availability(
             }
 
     # Calculate end_time and checks for conflict
-    end_time = start_time + timedelta(minutes=service.duration)
+    end_time = (
+        crud._normalize_to_utc(start_time) + timedelta(minutes=service.duration)
+    ).astimezone(ROME)
     has_conflict = await crud.check_appointment_conflict(
         db=db,
         start_time=start_time,
@@ -381,7 +383,9 @@ async def book_nail_appointment(
             "19:00 Europe/Rome; 19:00 is the latest start time."
         )
 
-    end_time = start_time + timedelta(minutes=service.duration)
+    end_time = (
+        crud._normalize_to_utc(start_time) + timedelta(minutes=service.duration)
+    ).astimezone(ROME)
 
     # Recheck at write time so a slot taken after the availability check is rejected.
     has_conflict = await crud.check_appointment_conflict(

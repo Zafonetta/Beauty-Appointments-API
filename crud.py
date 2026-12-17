@@ -22,6 +22,20 @@ class AppointmentOutsideWorkingHoursError(AppointmentConflictError):
 ROME = ZoneInfo("Europe/Rome")
 
 
+def _normalize_to_utc(dt: datetime) -> datetime:
+    """Treat naive values as Rome-local; normalize every instant to aware UTC."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ROME)
+    return dt.astimezone(timezone.utc)
+
+
+def _normalize_db_timestamp_to_utc(dt: datetime) -> datetime:
+    """Treat naive DB timestamps as UTC (SQLite drops the timezone from UTC defaults)."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def is_appointment_start_time_allowed(start_time: datetime) -> bool:
     """Whether an appointment starts between 09:00 and 19:00 Rome time."""
     local_start = (
@@ -30,6 +44,41 @@ def is_appointment_start_time_allowed(start_time: datetime) -> bool:
         else start_time.astimezone(ROME)
     )
     return time(9, 0) <= local_start.time().replace(tzinfo=None) <= time(19, 0)
+
+
+_WEEKLY_BLOCKED_WINDOWS = {
+    0: ((time(16, 0), time(17, 0)),),
+    1: ((time(16, 0), time(19, 0)),),
+    2: ((time(16, 0), time(17, 40)),),
+    3: ((time(16, 0), time(19, 0)),),
+    4: ((time(16, 0), time(17, 0)),),
+}
+
+
+def is_appointment_in_weekly_blocked_window(
+    start_time: datetime,
+    end_time: datetime,
+    buffer_min: int = 0,
+) -> bool:
+    """Return whether an appointment overlaps a recurring Rome-local blocked window."""
+    buffered_start = _normalize_to_utc(start_time) - timedelta(minutes=buffer_min)
+    buffered_end = _normalize_to_utc(end_time) + timedelta(minutes=buffer_min)
+    local_start = buffered_start.astimezone(ROME)
+    local_end = buffered_end.astimezone(ROME)
+
+    # Include adjacent local dates in case a buffered appointment crosses midnight.
+    day = local_start.date() - timedelta(days=1)
+    last_day = local_end.date() + timedelta(days=1)
+    while day <= last_day:
+        for blocked_start, blocked_end in _WEEKLY_BLOCKED_WINDOWS.get(day.weekday(), ()):
+            blocked_start_dt = datetime.combine(day, blocked_start, tzinfo=ROME)
+            blocked_end_dt = datetime.combine(day, blocked_end, tzinfo=ROME)
+            if buffered_start < _normalize_to_utc(blocked_end_dt) and (
+                buffered_end > _normalize_to_utc(blocked_start_dt)
+            ):
+                return True
+        day += timedelta(days=1)
+    return False
 
 
 # Helper: Fetch user by case-insensitive username
@@ -114,6 +163,7 @@ async def get_upcoming_appointments_for_telegram_user(
     telegram_user_id: str,
     now: datetime,
 ) -> tuple[models.User | None, list[models.Appointment]]:
+    now_utc = _normalize_to_utc(now)
     user = await get_user_by_telegram_id(db, telegram_user_id)
     if user is None:
         return None, []
@@ -121,7 +171,7 @@ async def get_upcoming_appointments_for_telegram_user(
         select(models.Appointment)
         .where(
             models.Appointment.user_id == user.id,
-            models.Appointment.start_time >= now,
+            models.Appointment.start_time >= now_utc,
         )
         .options(selectinload(models.Appointment.service))
         .order_by(models.Appointment.start_time)
@@ -154,6 +204,8 @@ async def get_recent_chat_messages(
     session_gap: timedelta = timedelta(hours=12), # defines the inactivity window between conversations
 ) -> list[models.ChatMessage]:
     """Fetch up to `limit` recent messages for a user if their latest activity is within `session_gap`."""
+    now_utc = _normalize_to_utc(now)
+    session_start = now_utc - session_gap
     # Find the most recent message timestamp for this user to check if an active session exists.
     latest_message_at = await db.scalar(
         select(func.max(models.ChatMessage.created_at)).where(
@@ -161,7 +213,10 @@ async def get_recent_chat_messages(
         )
     )
     # Start fresh with an empty history if there are no prior messages or the gap is too long.
-    if latest_message_at is None or latest_message_at < now - session_gap:
+    if (
+        latest_message_at is None
+        or _normalize_db_timestamp_to_utc(latest_message_at) < session_start
+    ):
         return []
 
     # Query the newest `limit` messages within the active session window.
@@ -169,7 +224,7 @@ async def get_recent_chat_messages(
         select(models.ChatMessage)
         .where(
             models.ChatMessage.telegram_user_id == telegram_user_id,
-            models.ChatMessage.created_at >= now - session_gap,
+            models.ChatMessage.created_at >= session_start,
         )
         .order_by(models.ChatMessage.created_at.desc())
         .limit(limit)
@@ -467,14 +522,23 @@ async def check_appointment_conflict(
         # # Optional ID of an appointment being rescheduled so it doesn't conflict with itself.
         exclude_appointment_id: int | None = None,
 ) -> bool:
-    # checks start_time (whether it starts between 09:00 and 19:00
+    # Validate in Rome-local time, then compare/query the absolute UTC instants.
     if not is_appointment_start_time_allowed(start_time):
-        return True # reports a conflict so the slot cannot be booked/used
+        return True
+
+    start_utc = _normalize_to_utc(start_time)
+    end_utc = _normalize_to_utc(end_time)
+    if is_appointment_in_weekly_blocked_window(
+        start_utc,
+        end_utc,
+        buffer_min=buffer_min,
+    ):
+        return True
 
     buffer = timedelta(minutes=buffer_min)
     conditions = [
-        models.Appointment.start_time < end_time + buffer,
-        models.Appointment.end_time + buffer > start_time,
+        models.Appointment.start_time < end_utc + buffer,
+        models.Appointment.end_time + buffer > start_utc,
     ]
     # When rescheduling an existing booking, ignore its own row in the database;
     # otherwise it could overlap its old time slot and falsely look like a conflict.
@@ -529,13 +593,6 @@ async def get_or_create_guest_user(
     await db.commit()
     await db.refresh(new_user)
     return new_user
-
-
-def _normalize_to_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=ROME).astimezone(timezone.utc)
-    return dt.astimezone(timezone.utc)
-
 
 
 async def create_appointment(
@@ -610,7 +667,7 @@ async def cancel_upcoming_appointment_for_telegram_user(
         .where(
             models.Appointment.id == appointment_id,
             models.Appointment.user_id == user.id,
-            models.Appointment.start_time >= now,
+            models.Appointment.start_time >= _normalize_to_utc(now),
         )
         .options(selectinload(models.Appointment.service))
     )
@@ -648,7 +705,10 @@ async def update_appointment(
         exclude_none=True,
     )
 
-    target_start_time = update_data.get("start_time", appointment.start_time)
+    target_start_time = _normalize_to_utc(
+        update_data.get("start_time", appointment.start_time)
+    )
+    current_start_time = _normalize_to_utc(appointment.start_time)
     target_service_id = update_data.get("service_id", appointment.service_id)
     if target_start_time is None or target_service_id is None:
         raise ValueError("Appointment start time and service are required.")
@@ -657,9 +717,11 @@ async def update_appointment(
     if not target_service:
         return None
 
-    target_end_time = target_start_time + timedelta(minutes=target_service.duration)
+    target_end_time = _normalize_to_utc(
+        target_start_time + timedelta(minutes=target_service.duration)
+    )
     schedule_changed = (
-        target_start_time != appointment.start_time
+        target_start_time != current_start_time
         or target_service_id != appointment.service_id
     )
     if schedule_changed and not is_appointment_start_time_allowed(target_start_time):

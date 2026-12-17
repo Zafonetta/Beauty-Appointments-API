@@ -59,6 +59,52 @@ def test_resolve_start_time_replaces_past_year_and_uses_rome_timezone():
     assert resolved == datetime(2026, 12, 10, 10, 30, tzinfo=telegram.ROME)
 
 
+def test_naive_local_and_aware_datetimes_normalize_to_same_utc_instant():
+    local_naive = datetime(2026, 12, 10, 10, 30)
+    local_aware = local_naive.replace(tzinfo=telegram.ROME)
+    utc_instant = datetime.fromisoformat("2026-12-10T09:30:00+00:00")
+
+    assert telegram.crud._normalize_to_utc(local_naive) == utc_instant
+    assert telegram.crud._normalize_to_utc(local_aware) == utc_instant
+    assert telegram._as_rome_time(utc_instant) == local_aware
+    assert telegram._as_rome_time(datetime(2026, 12, 10, 9, 30)) == local_aware
+
+
+@pytest.mark.asyncio
+async def test_create_appointment_persists_naive_local_times_as_utc():
+    class FakeDatabase:
+        def add(self, appointment):
+            self.appointment = appointment
+
+        async def commit(self):
+            return None
+
+        async def refresh(self, _appointment):
+            return None
+
+    appointment = AppointmentCreate(
+        service_id=4,
+        start_time=datetime(2026, 12, 10, 10, 30),
+        client_name="Elena",
+        client_phone="+393123456789",
+    )
+    db = FakeDatabase()
+
+    await telegram.crud.create_appointment(
+        db=db,
+        appointment=appointment,
+        user_id=1,
+        end_time=datetime(2026, 12, 10, 11, 30),
+    )
+
+    assert db.appointment.start_time == datetime.fromisoformat(
+        "2026-12-10T09:30:00+00:00"
+    )
+    assert db.appointment.end_time == datetime.fromisoformat(
+        "2026-12-10T10:30:00+00:00"
+    )
+
+
 @pytest.mark.parametrize(
     ("hour", "minute", "expected"),
     [
@@ -458,6 +504,63 @@ async def test_crud_conflict_check_handles_zero_or_multiple_results(
     )
 
     assert has_conflict is (existing_appointment is not None)
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "buffer_min", "blocked"),
+    [
+        ("2026-12-07T16:00:00", "2026-12-07T17:00:00", 0, True),  # Monday
+        ("2026-12-08T18:00:00", "2026-12-08T19:00:00", 0, True),  # Tuesday
+        ("2026-12-09T17:00:00", "2026-12-09T17:40:00", 0, True),  # Wednesday
+        ("2026-12-10T17:00:00", "2026-12-10T18:00:00", 0, True),  # Thursday
+        ("2026-12-11T16:30:00", "2026-12-11T17:00:00", 0, True),  # Friday
+        ("2026-12-08T15:50:00", "2026-12-08T16:00:00", 10, True),  # Buffer
+        ("2026-12-07T17:00:00", "2026-12-07T18:00:00", 0, False),
+        ("2026-12-09T17:40:00", "2026-12-09T18:00:00", 0, False),
+        ("2026-12-12T16:00:00", "2026-12-12T17:00:00", 0, False),  # Saturday
+        ("2026-12-13T16:00:00", "2026-12-13T17:00:00", 0, False),  # Sunday
+    ],
+)
+def test_weekly_blocked_windows_are_checked_in_rome(
+    start, end, buffer_min, blocked
+):
+    rome = telegram.ROME
+    start_time = datetime.fromisoformat(start).replace(tzinfo=rome)
+    end_time = datetime.fromisoformat(end).replace(tzinfo=rome)
+
+    assert telegram.crud.is_appointment_in_weekly_blocked_window(
+        start_time,
+        end_time,
+        buffer_min=buffer_min,
+    ) is blocked
+
+
+@pytest.mark.asyncio
+async def test_conflict_check_rejects_weekly_blocked_time_without_database_conflict():
+    class FakeDatabase:
+        async def execute(self, _statement):
+            pytest.fail("Weekly blocked windows should be rejected before DB query.")
+
+    blocked = await telegram.crud.check_appointment_conflict(
+        db=FakeDatabase(),
+        start_time=datetime(2026, 12, 8, 17, 0, tzinfo=telegram.ROME),
+        end_time=datetime(2026, 12, 8, 18, 0, tzinfo=telegram.ROME),
+    )
+    assert blocked is True
+
+
+@pytest.mark.asyncio
+async def test_conflict_check_applies_weekly_schedule_after_utc_conversion():
+    class FakeDatabase:
+        async def execute(self, _statement):
+            pytest.fail("UTC 15:00 is 16:00 in Rome on Tuesday and is blocked.")
+
+    blocked = await telegram.crud.check_appointment_conflict(
+        db=FakeDatabase(),
+        start_time=datetime.fromisoformat("2026-12-08T15:00:00+00:00"),
+        end_time=datetime.fromisoformat("2026-12-08T16:00:00+00:00"),
+    )
+    assert blocked is True
 
 
 def test_appointment_create_allows_omitted_client_email():
