@@ -24,9 +24,11 @@ async def clear_telegram_state():
     telegram.admin_message_clients.clear()
     telegram.admin_message_order.clear()
     telegram.pending_messages.clear()
+    telegram.pending_message_generations.clear()
     telegram.debounce_tasks.clear()
     telegram.debounce_locks.clear()
     telegram.turn_locks.clear()
+    telegram.latest_turn_generations.clear()
     yield
     tasks = list(telegram.debounce_tasks.values())
     for task in tasks:
@@ -1031,7 +1033,7 @@ async def test_debounce_batches_messages_for_one_user(monkeypatch):
     batches = []
     monkeypatch.setattr(telegram.webhook_module, "MESSAGE_DEBOUNCE_SECONDS", 0.02)
 
-    async def record_turn(chat_id, telegram_user_id, user_text):
+    async def record_turn(chat_id, telegram_user_id, user_text, **_kwargs):
         batches.append((chat_id, telegram_user_id, user_text))
 
     monkeypatch.setattr(telegram.webhook_module, "_process_client_turn", record_turn)
@@ -1049,7 +1051,7 @@ async def test_debounce_keeps_clients_in_separate_batches(monkeypatch):
     batches = []
     monkeypatch.setattr(telegram.webhook_module, "MESSAGE_DEBOUNCE_SECONDS", 0.01)
 
-    async def record_turn(chat_id, telegram_user_id, user_text):
+    async def record_turn(chat_id, telegram_user_id, user_text, **_kwargs):
         batches.append((chat_id, telegram_user_id, user_text))
 
     monkeypatch.setattr(telegram.webhook_module, "_process_client_turn", record_turn)
@@ -1062,6 +1064,103 @@ async def test_debounce_keeps_clients_in_separate_batches(monkeypatch):
         (100, "100", "Client one"),
         (200, "200", "Client two"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_debounce_serializes_turns_for_the_same_telegram_user(monkeypatch):
+    monkeypatch.setattr(telegram.webhook_module, "MESSAGE_DEBOUNCE_SECONDS", 0.005)
+    first_started = telegram.asyncio.Event()
+    release_first = telegram.asyncio.Event()
+    active_turns = 0
+    max_active_turns = 0
+    completed = []
+
+    async def record_turn(chat_id, telegram_user_id, user_text, **_kwargs):
+        nonlocal active_turns, max_active_turns
+        active_turns += 1
+        max_active_turns = max(max_active_turns, active_turns)
+        if user_text == "first":
+            first_started.set()
+            await release_first.wait()
+        completed.append(user_text)
+        active_turns -= 1
+
+    monkeypatch.setattr(telegram.webhook_module, "_process_client_turn", record_turn)
+    await telegram._enqueue_message(100, "user-1", "first")
+    await first_started.wait()
+    await telegram._enqueue_message(200, "user-1", "second")
+    await telegram.asyncio.sleep(0.02)
+    release_first.set()
+    await telegram.asyncio.sleep(0.03)
+
+    assert max_active_turns == 1
+    assert completed == ["first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_process_turn_discards_stale_reply_when_newer_message_arrives(monkeypatch):
+    _FakeTelegramClient.instances.clear()
+    monkeypatch.setattr(telegram.httpx, "AsyncClient", _FakeTelegramClient)
+    monkeypatch.setattr(
+        telegram.settings,
+        "telegram_bot_token",
+        SecretStr("test-token"),
+    )
+    saved_roles = []
+    _mock_telegram_turn_database(monkeypatch)
+
+    async def save_message(**kwargs):
+        saved_roles.append(kwargs["role"])
+
+    monkeypatch.setattr(telegram.crud, "save_chat_message", save_message)
+    monkeypatch.setattr(
+        telegram.webhook_module,
+        "_create_chat_session",
+        lambda **_kwargs: object(),
+    )
+    generation_started = telegram.asyncio.Event()
+    continue_generation = telegram.asyncio.Event()
+
+    async def slow_gemini_reply(_chat_session, _user_text):
+        generation_started.set()
+        await continue_generation.wait()
+        return SimpleNamespace(function_calls=[], text="Stale response")
+
+    async def no_tool_calls(**kwargs):
+        return kwargs["response"], None, False
+
+    monkeypatch.setattr(
+        telegram.webhook_module,
+        "_send_gemini_message",
+        slow_gemini_reply,
+    )
+    monkeypatch.setattr(
+        telegram.webhook_module,
+        "_handle_function_calls",
+        no_tool_calls,
+    )
+
+    telegram.latest_turn_generations["123"] = 1
+    old_turn = telegram.asyncio.create_task(
+        telegram._process_client_turn(
+            chat_id=123,
+            telegram_user_id="123",
+            user_text="What dates are free?",
+            turn_generation=1,
+        )
+    )
+    await generation_started.wait()
+    await telegram._enqueue_message(
+        chat_id=123,
+        telegram_user_id="123",
+        text="Tomorrow at 11",
+    )
+    continue_generation.set()
+    await old_turn
+
+    assert _FakeTelegramClient.instances == []
+    assert "model" not in saved_roles
+    assert telegram.latest_turn_generations["123"] == 2
 
 
 @pytest.mark.asyncio
@@ -1551,6 +1650,11 @@ def test_system_instruction_uses_private_studio_and_first_name_only(monkeypatch)
     assert "surname" in prompt
     assert "ask which day and time they prefer" in prompt
     assert "Do not invent, choose, or offer a specific time" in prompt
+    assert "Добро пожаловать к Лене" in prompt
+    assert "'Маникюр без покрытия'" in prompt
+    assert "'Маникюр с гель-лаком'" in prompt
+    assert "'Наращивание'" in prompt
+    assert "Маникюр' is masculine" in prompt
 
 
 @pytest.mark.asyncio

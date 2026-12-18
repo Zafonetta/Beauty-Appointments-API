@@ -27,7 +27,9 @@ from .state import (
     MESSAGE_DEBOUNCE_SECONDS,
     active_chats, active_chat_dates, active_chat_last_activity,
     processed_update_ids, processed_update_order, pending_messages,
-    debounce_tasks, debounce_locks, turn_locks, _get_welcome_message,
+    pending_message_generations,
+    debounce_tasks, debounce_locks, turn_locks, latest_turn_generations,
+    _get_welcome_message,
     _message_language, _localized_error_message, GEMINI_MODEL, GEMINI_FALLBACK_MODEL, _first_name,
 )
 from .tools import (
@@ -63,8 +65,18 @@ async def _process_client_turn(
     chat_id: int,
     telegram_user_id: str,
     user_text: str,
+    turn_generation: int | None = None,
 ) -> None:
     """Process one incoming client message, run Gemini/tools, and send the reply."""
+    generation_key = telegram_user_id or str(chat_id)
+
+    def is_current_turn() -> bool:
+        return (
+            turn_generation is None
+            or latest_turn_generations.get(generation_key, turn_generation)
+            == turn_generation
+        )
+
     # Detect language before the try block so error fallbacks match the user's language.
     language = _message_language(user_text)
     bot_token = settings.telegram_bot_token.get_secret_value()
@@ -133,6 +145,9 @@ async def _process_client_turn(
                 )
                 active_chats[chat_id] = chat_session
                 response = await _send_gemini_message(chat_session, user_text)
+            if not is_current_turn():
+                logger.info("Discarding stale Telegram turn before tool execution.")
+                return
             response, booking_result, booking_succeeded = await _handle_function_calls(
                 response=response,
                 chat_session=chat_session,
@@ -140,6 +155,9 @@ async def _process_client_turn(
                 telegram_user_id=telegram_user_id,
                 profile=profile,
             )
+            if not is_current_turn():
+                logger.info("Discarding stale Telegram turn after tool execution.")
+                return
             # Build final reply text, save assistant message, and record activity time.
             reply_text = _final_reply_text(
                 response=response,
@@ -153,6 +171,10 @@ async def _process_client_turn(
                     or _first_name(getattr(profile, "username", None))
                     or "Client"
             ) if "profile" in locals() and profile is not None else "Client"
+
+            if not is_current_turn():
+                logger.info("Discarding stale Telegram reply before delivery.")
+                return
 
             # Deliver the final text response to Telegram via an async HTTP client
             try:
@@ -179,6 +201,9 @@ async def _process_client_turn(
             except httpx.HTTPError:
                 logger.exception("Failed to deliver Telegram reply or admin notification")
 
+            if not is_current_turn():
+                logger.info("Skipping chat-history save for a stale Telegram reply.")
+                return
             await crud.save_chat_message(
                     db=db,
                     telegram_user_id=telegram_user_id,
@@ -189,6 +214,9 @@ async def _process_client_turn(
     except Exception:
         # Log unexpected failures and fall back to a localized user-facing message
         logger.exception("Telegram conversation turn failed")
+        if not is_current_turn():
+            logger.info("Discarding stale Telegram error fallback.")
+            return
         reply_text = _localized_error_message(language)
 
     # Deliver the final text response to Telegram via an async HTTP client
@@ -212,18 +240,21 @@ async def _flush_message_batch(chat_id: int, telegram_user_id: str) -> None:
             if debounce_tasks.get(chat_id) is not current_task:
                 return
             messages = pending_messages.pop(chat_id, [])
+            batch_generation = pending_message_generations.pop(chat_id, 0)
             debounce_tasks.pop(chat_id, None)
+            generation_key = telegram_user_id or str(chat_id)
         if not messages:
             return
 
-        # A distinct lock serializes turns for one Gemini chat while still
-        # allowing incoming updates to buffer during an in-flight model call.
-        turn_lock = turn_locks.setdefault(chat_id, asyncio.Lock())
+        # Locks are process-local; generation checks also drop stale replies when
+        # another update arrives during an in-flight model call on this instance.
+        turn_lock = turn_locks.setdefault(generation_key, asyncio.Lock())
         async with turn_lock:
             await _process_client_turn(
                 chat_id=chat_id,
                 telegram_user_id=telegram_user_id,
                 user_text="\n".join(messages),
+                turn_generation=batch_generation,
             )
     except asyncio.CancelledError:
         # Never swallow task cancellation signals
@@ -232,11 +263,24 @@ async def _flush_message_batch(chat_id: int, telegram_user_id: str) -> None:
         logger.exception("Failed to flush Telegram message batch")
 
 
-async def _enqueue_message(chat_id: int, telegram_user_id: str, text: str) -> None:
+async def _enqueue_message(
+    chat_id: int,
+    telegram_user_id: str,
+    text: str,
+    turn_generation: int | None = None,
+) -> None:
     """Append a message to the chat's debounce buffer and reset its flush timer."""
     # Use a per-chat lock so buffer mutations and timer replacements stay atomic.
     buffer_lock = debounce_locks.setdefault(chat_id, asyncio.Lock())
     async with buffer_lock:
+        generation_key = telegram_user_id or str(chat_id)
+        if turn_generation is None:
+            latest_turn_generations[generation_key] = (
+                latest_turn_generations.get(generation_key, 0) + 1
+            )
+        else:
+            latest_turn_generations[generation_key] = turn_generation
+        pending_message_generations[chat_id] = latest_turn_generations[generation_key]
         # Queue the incoming message text for the current batch
         pending_messages.setdefault(chat_id, []).append(text)
         # Cancel any still-running timer so the debounce window resets on the latest message.
@@ -300,6 +344,14 @@ async def telegram_webhook(request: Request, db: DbSession):
         logger.warning("Ignoring admin sender message outside the configured admin chat.")
         return {"ok": True}
 
+    # Invalidate any in-flight response as soon as any client update arrives,
+    # including /start, location questions, and messages that are not enqueued.
+    generation_key = str(sender_id or chat_id)
+    latest_turn_generations[generation_key] = (
+        latest_turn_generations.get(generation_key, 0) + 1
+    )
+    turn_generation = latest_turn_generations[generation_key]
+
     user_text = message.get("text") or message.get("caption") or ""
 
     language = _message_language(user_text)
@@ -357,5 +409,6 @@ async def telegram_webhook(request: Request, db: DbSession):
         chat_id=chat_id,
         telegram_user_id=str(sender_id or chat_id),
         text=user_text,
+        turn_generation=turn_generation,
     )
     return {"ok": True, "queued": True}

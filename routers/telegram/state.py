@@ -64,9 +64,11 @@ processed_update_order: deque[int] = deque() # FIFO double-ended queue to evict 
 admin_message_clients: dict[int, int] = {} # Maps admin chat message_id -> client chat_id so admin replies route back
 admin_message_order: deque[int] = deque() # FIFO double-ended queue to evict oldest admin reply mappings past limit
 pending_messages: dict[int, list[str]] = {}
+pending_message_generations: dict[int, int] = {}
 debounce_tasks: dict[int, asyncio.Task] = {}
 debounce_locks: dict[int, asyncio.Lock] = {} # buffers rapid messages briefly before calling Gemini once
-turn_locks: dict[int, asyncio.Lock] = {} # serializes Gemini/tool execution per chat_id so turns don't overlap.
+turn_locks: dict[str, asyncio.Lock] = {} # Serializes turns per Telegram user within this process.
+latest_turn_generations: dict[str, int] = {} # Invalidates replies when newer user input arrives.
 
 CHECK_AVAILABILITY_TOOL = "check_nail_appointment_availability"
 BOOK_APPOINTMENT_TOOL = "book_nail_appointment"
